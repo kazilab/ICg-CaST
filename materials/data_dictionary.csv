@@ -1,8 +1,8 @@
 field_name,field_group,description,unit_or_scale,synthetic_or_real,notes
 sample_id,identifier,Synthetic sample identifier,string,synthetic,No real subject identity.
-chemical_archetype,exposure,Synthetic exposure archetype label,categorical,synthetic,Names are mechanistic motifs rather than real chemicals.
-dose,exposure,Bounded internal exposure intensity sampled from the simulation prior,relative scale,synthetic,Configurable through SimConfig dose parameters.
-coefficient_seed,simulation metadata,Seed used for coefficient-prior sampling; -1 indicates point mode,integer,synthetic,Set by SimConfig coefficient_mode and coefficient_seed.
+chemical_archetype,exposure,Synthetic exposure archetype label,categorical,synthetic,Defaults are mechanistic motifs. A calibration bundle can supply chemical IDs as labels.
+dose,exposure,Bounded exposure intensity sampled from the simulation prior,relative scale,synthetic,The simulator adjusts this value each month to calculate the internal dose.
+coefficient_seed,simulation metadata,Seed for the coefficient draw shared by the cohort,integer,synthetic,Point mode records -1. Prior sampling defaults to the simulation seed if no coefficient seed is set.
 kcc1_electrophilic_or_metabolically_activated,KCC,Electrophilic or metabolically activated KCC coordinate,0 to 1,synthetic,Archetype prior plus noise.
 kcc2_genotoxic,KCC,Genotoxic KCC coordinate,0 to 1,synthetic,Archetype prior plus noise.
 kcc3_DNA_repair_or_genomic_instability,KCC,DNA repair or genomic-instability KCC coordinate,0 to 1,synthetic,Archetype prior plus noise.
@@ -28,21 +28,22 @@ state_final_epigenetic_age,qAOP state,Final simulated epigenetic-age state,relat
 state_auc_epigenetic_age,qAOP state,Time-normalized area under epigenetic-age trajectory,relative state scale,synthetic,One of the model-eligible qAOP summaries.
 state_final_proliferation,qAOP state,Final simulated proliferation state,0 to 1,synthetic,One of the model-eligible qAOP summaries.
 state_auc_proliferation,qAOP state,Time-normalized area under proliferation trajectory,0 to 1,synthetic,One of the model-eligible qAOP summaries.
-state_final_mutation_rate,qAOP state,Final simulated mutation-rate state,0 to 1,synthetic,One of the model-eligible qAOP summaries.
-state_auc_mutation_rate,qAOP state,Time-normalized area under mutation-rate trajectory,0 to 1,synthetic,One of the model-eligible qAOP summaries.
+state_final_mutation_rate,qAOP state,Final simulated mutation-rate state,nonnegative relative scale,synthetic,One of the model-eligible qAOP summaries.
+state_auc_mutation_rate,qAOP state,Time-normalized area under mutation-rate trajectory,nonnegative relative scale,synthetic,One of the model-eligible qAOP summaries.
 state_final_clone_fraction,qAOP state,Final simulated clone fraction,0 to 1,synthetic,One of the model-eligible qAOP summaries.
 state_auc_clone_fraction,qAOP state,Time-normalized area under clone-fraction trajectory,0 to 1,synthetic,One of the model-eligible qAOP summaries.
 state_final_driver_count_proxy,qAOP state,Final simulated driver-count proxy,relative state scale,synthetic,One of the model-eligible qAOP summaries.
 state_auc_driver_count_proxy,qAOP state,Time-normalized area under driver-count proxy trajectory,relative state scale,synthetic,One of the model-eligible qAOP summaries.
 state_final_immune_clearance,qAOP state,Final simulated immune-clearance state,positive relative scale,synthetic,One of the model-eligible qAOP summaries.
 state_auc_immune_clearance,qAOP state,Time-normalized area under immune-clearance trajectory,positive relative scale,synthetic,One of the model-eligible qAOP summaries.
-state_final_latent_risk,endpoint-derived state,Final latent event-risk state,0 to 1,synthetic,Excluded from training features.
-state_auc_latent_risk,endpoint-derived state,Time-normalized area under latent-risk trajectory,0 to 1,synthetic,Excluded from training features.
-tx_*,transcriptomic,Synthetic transcript-module activity,real-valued relative scale,synthetic,Generated from qAOP states and archetype effects.
-epi_*,epigenomic,Synthetic epigenomic module activity,real-valued relative scale,synthetic,Generated from qAOP states and archetype effects.
-sig_activity_*,mutational signature,Synthetic signature activity estimate,nonnegative relative scale,synthetic,Generated from archetype signature profile.
-sig96_*,mutational context,Synthetic 96-channel mutation context count,count,synthetic,Generated from signature profile and mutation burden.
-mut_total_count,mutation burden,Synthetic total mutation count,count,synthetic,Generated from mutation-rate and signature process.
-future_cancer_transition_event,endpoint,Synthetic future transition event label,0 or 1,synthetic,Training target by default.
-future_event_probability,endpoint,Synthetic event probability used to sample the event,0 to 1,synthetic,Excluded from training features.
-high_risk_transition_state,endpoint-derived label,Quantile-derived high-risk latent-state label,0 or 1,synthetic,Excluded from training features.
+state_final_latent_risk,endpoint-derived state,Unscaled latent risk in the final month,0 to 1,synthetic,Excluded from training features.
+state_auc_latent_risk,endpoint-derived state,Time-normalized area under the latent-risk trajectory,0 to 1,synthetic,Excluded from training features. The two sign-flip benchmarks retain the baseline time average.
+state_cumulative_latent_risk,endpoint-derived state,Sum of monthly hazard contributions -log(1 - latent_risk),nonnegative,synthetic,Used to calculate future_event_probability and excluded from training features.
+tx_*,transcriptomic,Synthetic transcript-module activity,real-valued relative scale,synthetic,18 modules with additive noise and optional calibration multipliers.
+epi_*,epigenomic,Synthetic epigenomic module activity,real-valued relative scale,synthetic,8 modules with additive noise.
+sig_activity_*,mutational signature,Cosine similarity between the observed context frequencies and a signature profile,0 to 1,synthetic,One score per profile. Scores need not sum to one.
+sig96_*,mutational context,Synthetic count in one of 96 mutation contexts,count,synthetic,The 96 counts sum to mut_total_count. Baseline models use signature scores and total burden.
+mut_total_count,mutation burden,Synthetic total mutation count,count,synthetic,Poisson draw from simulated state summaries with a minimum count set by the registry.
+future_cancer_transition_event,endpoint,Synthetic transition event over the simulated period,0 or 1,synthetic,Binary draw from future_event_probability and default training target.
+future_event_probability,endpoint,Event probability over the simulated period,0 to 1,synthetic,Computed as 1 - exp(-event_hazard_scale * state_cumulative_latent_risk). Excluded from training features.
+high_risk_transition_state,endpoint-derived label,Final latent risk at or above the configured cohort quantile,0 or 1,synthetic,The default quantile is 0.72. Excluded from training features.
