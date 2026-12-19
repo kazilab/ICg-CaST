@@ -1,9 +1,10 @@
-include README.md
-include CHANGELOG.md
-include CITATION.cff
-include CONTRIBUTING.md
-include LICENSE
-include Makefile
-recursive-include docs *.md
-recursive-include examples *.sh
+include README.md CHANGELOG.md CITATION.cff CONTRIBUTING.md LICENSE Makefile
+include requirements.txt streamlit_app.py
+recursive-include docs *.md *.py *.txt *.css
+recursive-include examples *.py *.sh
 recursive-include materials *.csv *.json
+recursive-include scripts *.py
+recursive-include tests *.py *.json *.csv
+recursive-include src/icg_cast/data *.yaml *.csv *.css
+recursive-include src/icg_cast/data/handbook *.md *.html *.pdf *.png
+prune docs/_build

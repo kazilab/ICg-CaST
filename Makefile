@@ -1,6 +1,6 @@
 PYTHON ?= python
 
-.PHONY: install lint test build docs demo app check clean
+.PHONY: install lint test build smoke-dist docs demo app check clean
 
 install:
 	$(PYTHON) -m pip install -e ".[dev]"
@@ -13,6 +13,10 @@ test:
 
 build:
 	$(PYTHON) -m build
+
+# Build wheel + sdist, install each in a fresh venv, run the CLI outside the repo.
+smoke-dist:
+	$(PYTHON) scripts/smoke_installed_package.py
 
 docs:
 	sphinx-build -b html docs docs/_build/html

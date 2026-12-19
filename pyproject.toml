@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -47,7 +47,9 @@ docs = [
     "myst-parser[linkify]>=2.0",
 ]
 app = [
-    "streamlit>=1.36",
+    # 1.58 is the version the hardened public app was tested with (width="stretch", error-detail modes).
+    "streamlit>=1.58",
+    "altair>=5.0,<7",
 ]
 
 [project.scripts]
@@ -64,6 +66,18 @@ version = {attr = "icg_cast._branding.VERSION"}
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["icg_cast*"]
+
+# Runtime resources for coefficients, benchmark identity and the Streamlit app.
+[tool.setuptools.package-data]
+icg_cast = [
+    "data/*.yaml", "data/*.csv", "data/benchmarks/*.yaml",
+    "data/workbench.css", "data/handbook/*.md", "data/handbook/*.html",
+    "data/handbook/*.pdf", "data/handbook/figures/*.png",
+]
+
+[tool.pytest.ini_options]
+# Sphinx copies linked test sources into docs/_build as downloads.
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 110
