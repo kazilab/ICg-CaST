@@ -1,9 +1,8 @@
 """Time-to-event outcomes and causal time-shift estimands.
 
-PLAN.md reference: section 7.6. Replaces the binary
-`future_cancer_transition_event` with a time-to-threshold survival outcome
-and supports counterfactual RMST (Restricted Mean Survival Time) shifts under
-do-interventions.
+Adds a time-to-threshold outcome alongside `future_cancer_transition_event`
+and estimates changes in restricted mean survival time (RMST) under model
+interventions.
 
 This module deliberately avoids `lifelines`, `pysurvival`, and other extra
 dependencies for v0.1 because the survival task is simple right-censored RMST.
@@ -11,13 +10,27 @@ dependencies for v0.1 because the survival task is simple right-censored RMST.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Literal
 
 import numpy as np
 import pandas as pd
 
 SurvivalReason = Literal["event", "administrative", "truncated"]
+
+
+def _threshold_outcome(
+    months: np.ndarray, risk: np.ndarray, threshold: float, horizon: int | None
+) -> tuple[int, int, SurvivalReason]:
+    """Use the first crossing in calendar order and censor at the last available month."""
+    last = int(months.max(initial=0))
+    cutoff = last if horizon is None else min(horizon, last)
+    crossings = months[(months <= cutoff) & (risk >= threshold)]
+    if crossings.size:
+        return int(crossings.min()), 1, "event"
+    if horizon is not None and last < horizon:
+        return last, 0, "truncated"
+    return cutoff, 0, "administrative"
 
 
 def time_to_event(
@@ -28,9 +41,9 @@ def time_to_event(
 ) -> tuple[int, int, SurvivalReason]:
     """Return ``(time_index, event_observed, reason)`` for threshold crossing.
 
-    Right-censors at `horizon` (or the length of the trajectory if omitted).
-    Time is reported as the 1-indexed month of the first crossing, matching
-    the existing simulator schema. ``reason`` is ``"event"`` for an observed
+    Uses the simulator's one-based ``month`` column when present, otherwise
+    the one-based row position. Right-censors at `horizon` or the last
+    available month. ``reason`` is ``"event"`` for an observed
     crossing, ``"administrative"`` for censoring at the requested horizon, and
     ``"truncated"`` when the trajectory ends before the requested horizon.
     """
@@ -38,15 +51,8 @@ def time_to_event(
         raise KeyError(f"trajectory missing column: {column}")
     if horizon is not None and (not isinstance(horizon, int) or isinstance(horizon, bool) or horizon <= 0):
         raise ValueError("horizon must be a positive integer or None")
-    values = trajectory[column].to_numpy()
-    observed_months = len(values)
-    analysis_months = observed_months if horizon is None else min(horizon, observed_months)
-    crossings = np.where(values[:analysis_months] >= threshold)[0]
-    if crossings.size == 0:
-        if horizon is not None and observed_months < horizon:
-            return int(observed_months), 0, "truncated"
-        return int(analysis_months), 0, "administrative"
-    return int(crossings[0] + 1), 1, "event"
+    months = trajectory["month"].to_numpy() if "month" in trajectory else np.arange(1, len(trajectory) + 1)
+    return _threshold_outcome(months, trajectory[column].to_numpy(), threshold, horizon)
 
 
 def add_survival_columns(
@@ -82,14 +88,8 @@ def add_survival_columns(
     return out
 
 
-def restricted_mean_survival(times: np.ndarray, events: np.ndarray, horizon: int) -> float:
-    """Kaplan-Meier-based RMST up to `horizon`.
-
-    Uses a grouped step-function integral. Events after `horizon` are treated
-    as administratively censored at `horizon`. For tied rows at the same time,
-    events are applied in one canonical Kaplan-Meier step before same-time
-    censoring removes subjects from the risk set.
-    """
+def _survival_steps(times: np.ndarray, events: np.ndarray, horizon: int) -> Iterator[tuple[int, float]]:
+    """Yield the right-continuous Kaplan–Meier estimate at each observed month."""
     times = np.asarray(times, dtype=int)
     events = np.asarray(events, dtype=int)
     if not isinstance(horizon, int) or isinstance(horizon, bool) or horizon < 0:
@@ -98,28 +98,48 @@ def restricted_mean_survival(times: np.ndarray, events: np.ndarray, horizon: int
         raise ValueError("times and events must have the same length")
     if not np.isin(events, [0, 1]).all():
         raise ValueError("events must be encoded as 0/1")
-    if times.size == 0:
-        return float(horizon)
-
     n_at_risk = times.size
-    surv = 1.0
+    survival = 1.0
+    yield 0, survival
+    for month in np.unique(times[(times >= 0) & (times <= horizon)]):
+        tied = times == month
+        deaths = int(np.sum(tied & (events == 1)))
+        if deaths:
+            survival *= (n_at_risk - deaths) / n_at_risk
+        n_at_risk -= int(np.sum(tied))
+        yield int(month), survival
+
+
+def restricted_mean_survival(times: np.ndarray, events: np.ndarray, horizon: int) -> float:
+    """Kaplan-Meier-based RMST up to `horizon`.
+
+    Uses a grouped step-function integral. Events after `horizon` are treated
+    as administratively censored at `horizon`. For tied rows at the same time,
+    events are applied in one canonical Kaplan-Meier step before same-time
+    censoring removes subjects from the risk set.
+    """
     rmst = 0.0
-    prev_t = 0
+    prev_month, prev_survival = 0, 1.0
+    for month, survival in _survival_steps(times, events, horizon):
+        rmst += prev_survival * (month - prev_month)
+        prev_month, prev_survival = month, survival
+    return float(rmst + prev_survival * (horizon - prev_month))
 
-    for t in sorted(int(t) for t in np.unique(times[times <= horizon])):
-        if t < prev_t:
-            continue
-        rmst += surv * (t - prev_t)
-        at_time = times == t
-        event_count = int(np.sum(at_time & (events == 1)))
-        if event_count and n_at_risk > 0:
-            surv *= (n_at_risk - event_count) / n_at_risk
-        n_at_risk -= int(np.sum(at_time))
-        prev_t = t
 
-    if prev_t < horizon:
-        rmst += surv * (horizon - prev_t)
-    return float(rmst)
+def survival_curves(cohort: pd.DataFrame, group_col: str, horizon: int) -> pd.DataFrame:
+    """Monthly Kaplan–Meier survival by group, using the same risk sets as RMST."""
+    curves = []
+    for group, rows in cohort.groupby(group_col):
+        steps = list(_survival_steps(
+            rows["time_to_high_risk_threshold"].to_numpy(), rows["event_observed"].to_numpy(), horizon
+        ))
+        times, survival = zip(*steps, strict=True)
+        months = np.arange(horizon + 1)
+        indices = np.searchsorted(times, months, side="right") - 1
+        curves.append(pd.DataFrame({group_col: group, "month": months, "survival": np.asarray(survival)[indices]}))
+    if not curves:
+        return pd.DataFrame(columns=[group_col, "month", "survival"])
+    return pd.concat(curves, ignore_index=True)
 
 
 def counterfactual_rmst_difference(
@@ -152,26 +172,22 @@ def counterfactual_rmst_difference(
             f"{sorted(required)}; missing {sorted(missing)}"
         )
 
+    # Keep both the intervention's input and seeded subject draws independent of panel row order.
+    cohort = cohort.sort_values(["sample_id", "month"]).reset_index(drop=True)
     rng = np.random.default_rng(random_state)
 
     def _rmst_for(df: pd.DataFrame) -> float:
-        df_reset = df.reset_index(drop=True)
-        if df_reset.empty:
-            return restricted_mean_survival(np.array([], dtype=int), np.array([], dtype=int), horizon)
-        group_column = "_survival_id" if "_survival_id" in df_reset.columns else "sample_id"
-        grouped = df_reset.groupby(group_column, sort=False)
-        group_order = list(grouped.groups)
-        model_frame = df_reset.drop(columns=["_survival_id"], errors="ignore")
+        group_column = "_survival_id" if "_survival_id" in df.columns else "sample_id"
+        groups = df.groupby(group_column, sort=False, observed=True).indices
+        model_frame = df.drop(columns=["_survival_id"], errors="ignore")
         proba = model.predict_proba(model_frame)[:, 1]
-        times = np.full(len(group_order), horizon, dtype=int)
-        events = np.zeros_like(times)
-        for i, group_id in enumerate(group_order):
-            g = grouped.get_group(group_id)
-            risk = proba[g.index.to_numpy()]
-            crossings = np.where(risk >= threshold)[0]
-            if crossings.size:
-                times[i] = int(g["month"].to_numpy()[crossings[0]])
-                events[i] = 1
+        months = df["month"].to_numpy()
+        times = np.empty(len(groups), dtype=int)
+        events = np.empty_like(times)
+        for i, positions in enumerate(groups.values()):
+            times[i], events[i], _ = _threshold_outcome(
+                months[positions], proba[positions], threshold, horizon
+            )
         return restricted_mean_survival(times, events, horizon)
 
     def _bootstrap_panel(sample_ids: np.ndarray) -> pd.DataFrame:
@@ -182,9 +198,11 @@ def counterfactual_rmst_difference(
             pieces.append(piece)
         return pd.concat(pieces, ignore_index=True)
 
-    base = _rmst_for(cohort)
-    cf = _rmst_for(intervention(cohort))
-    delta = float(cf - base)
+    def _difference(panel: pd.DataFrame) -> float:
+        baseline = _rmst_for(panel)
+        return _rmst_for(intervention(panel.copy())) - baseline
+
+    delta = _difference(cohort)
 
     n = cohort["sample_id"].nunique()
     ids = cohort["sample_id"].unique()
@@ -192,7 +210,7 @@ def counterfactual_rmst_difference(
     for b in range(n_bootstrap):
         sample_ids = rng.choice(ids, size=n, replace=True)
         sub = _bootstrap_panel(sample_ids)
-        diffs[b] = _rmst_for(intervention(sub)) - _rmst_for(sub)
+        diffs[b] = _difference(sub)
     ci_low, ci_high = np.quantile(diffs, [0.025, 0.975])
     return delta, float(ci_low), float(ci_high)
 
@@ -208,30 +226,28 @@ def survival_table(
     :func:`add_survival_columns`), the table also breaks the non-event count
     into administrative (``n_censored_administrative``, reached horizon
     without crossing the threshold) and truncated (``n_censored_truncated``,
-    trajectory ended before horizon) bins so mixed-horizon analyses can tell
-    the two apart.
+    trajectory ended before horizon) bins. Counts and event rates refer to
+    the reporting horizon, which can differ from the original follow-up.
     """
     if horizon is None:
         horizon = int(cohort["time_to_high_risk_threshold"].max())
     has_reason = "time_to_event_reason" in cohort.columns
     rows: list[dict[str, object]] = []
     for name, sub in cohort.groupby(group_col):
-        rmst = restricted_mean_survival(
-            sub["time_to_high_risk_threshold"].to_numpy(),
-            sub["event_observed"].to_numpy(),
-            horizon=horizon,
-        )
+        times = sub["time_to_high_risk_threshold"].to_numpy()
+        events = sub["event_observed"].to_numpy()
+        rmst = restricted_mean_survival(times, events, horizon=horizon)
+        observed = (events == 1) & (times <= horizon)
         row: dict[str, object] = {
             group_col: name,
             "n": int(len(sub)),
-            "event_rate": float(sub["event_observed"].mean()),
+            "event_rate": float(observed.mean()),
             "rmst": rmst,
             "horizon": int(horizon),
         }
         if has_reason:
-            reasons = sub["time_to_event_reason"].astype(str)
-            row["n_events"] = int((reasons == "event").sum())
-            row["n_censored_administrative"] = int((reasons == "administrative").sum())
-            row["n_censored_truncated"] = int((reasons == "truncated").sum())
+            row["n_events"] = int(observed.sum())
+            row["n_censored_administrative"] = int((~observed & (times >= horizon)).sum())
+            row["n_censored_truncated"] = int((~observed & (times < horizon)).sum())
         rows.append(row)
     return pd.DataFrame(rows).sort_values("rmst", ascending=False).reset_index(drop=True)

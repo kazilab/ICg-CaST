@@ -4,7 +4,7 @@ Every module coefficient, the per-modality measurement noise, the
 signature-mixing weights, and the Poisson rate for the total mutation
 count are sourced from the coefficient registry — see
 :mod:`icg_cast.coefficients` and the ``omics.*`` block in
-``materials/coefficient_cards.yaml``.
+``icg_cast/data/coefficient_cards.yaml``.
 
 Each transcriptomic and epigenomic module is expressed as a linear
 combination of named input features. The ``PRC2_mitotic_clock`` recipe
@@ -15,7 +15,6 @@ pairs.
 
 from __future__ import annotations
 
-import functools
 import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -24,8 +23,8 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit
 
-from .coefficients import register_registry_derived_cache
 from .coefficients import registry as _registry
+from .coefficients import registry_derived_cache
 from .constants import ARCHETYPE_SIGNATURE, EPI_MODULES, TRANSCRIPT_MODULES
 
 if TYPE_CHECKING:
@@ -113,7 +112,7 @@ def _build_recipe(prefix: str, modules: dict[str, list[str]]) -> dict[str, list[
     return out
 
 
-@functools.cache
+@registry_derived_cache
 def _omics_coefficients() -> _OmicsCoefficients:
     """Materialise the omics-block coefficient bundle from the active registry."""
     r = _registry()
@@ -142,9 +141,6 @@ def _omics_coefficients() -> _OmicsCoefficients:
         mut_total_ros=g("omics.mut_total.ros_coeff"),
         mut_total_min=int(g("omics.mut_total.min_count")),
     )
-
-
-register_registry_derived_cache(_omics_coefficients.cache_clear)
 
 
 def _cosine_similarity(first: np.ndarray, second: np.ndarray) -> float:

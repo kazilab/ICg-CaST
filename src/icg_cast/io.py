@@ -29,9 +29,9 @@ def ensure_dir(
     output_dir = Path(path)
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
-        probe = output_dir / ".icg_cast_write_test"
-        probe.write_text("", encoding="utf-8")
-        probe.unlink()
+        # A fixed probe name can overwrite an existing file or another writer's probe.
+        with tempfile.NamedTemporaryFile(dir=output_dir, prefix=".icg_cast_write_test_"):
+            pass
         return output_dir
     except OSError as exc:
         if fallback_prefix is not None:

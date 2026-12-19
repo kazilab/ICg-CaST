@@ -1,4 +1,4 @@
-"""ICg-Bench: a public causal benchmark with a known data-generating process.
+"""ICg-Bench compares models on synthetic cohorts with known state values.
 
 Four scored tasks:
 
@@ -7,10 +7,9 @@ Four scored tasks:
 3. ``task_intervention_conformity`` Fraction of ``do_*`` interventions whose mean predicted-risk change matches the expected sign.
 4. ``task_cross_host_generalization`` Source-to-target AUROC and transfer gap when host-susceptibility distributions shift.
 
-The benchmark is intentionally a synthetic-DGP-with-known-ground-truth setup
-because that is the only setting in biology where causal estimands can be
-scored exactly. Real-data calibration is handled by `data_sources/` adapters
-and is out of scope for ICg-Bench scoring.
+Use ``runner.fit_benchmark`` and ``runner.evaluate_benchmark`` for the
+workbench experiment. ``run_benchmark`` assembles precomputed task results.
+Intervention scores measure model responses to edits of predicted states.
 """
 
 from .dgp import DGPVariant, list_variants, load_variant

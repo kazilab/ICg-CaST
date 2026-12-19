@@ -5,31 +5,27 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from ..constants import KCC_NAMES
-from ..data_sources.common import DataSourceBundle, read_local_table
+from ..data_sources.common import DataSourceBundle
+from ._tables import calibration_table
 
-_KCC_ID_PATTERN = re.compile(r"KCC\s*(\d+)", re.IGNORECASE)
+_KCC_ID_PATTERN = re.compile(r"\bkcc\s*(\d+)\b(?!\.\d)")
+_KCC_NAME_INDEX = {
+    alias.casefold(): index
+    for index, name in enumerate(KCC_NAMES)
+    for alias in (name, f"kcc{index + 1}", f"kcc{index + 1}_{name}")
+}
 
 
 def _resolve_kcc_index(value: object) -> int | None:
-    """Resolve a user-provided KCC identifier to a 0-based KCC_NAMES index."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    match = _KCC_ID_PATTERN.fullmatch(text) or _KCC_ID_PATTERN.search(text)
-    if match:
-        idx = int(match.group(1)) - 1
-        if 0 <= idx < len(KCC_NAMES):
-            return idx
-        return None
-    if text in KCC_NAMES:
-        return KCC_NAMES.index(text)
-    return None
+    """Resolve a canonical name, simulator column or single KCC token to a zero-based index."""
+    text = str(value).strip().casefold()
+    matches = _KCC_ID_PATTERN.findall(text)
+    if len(matches) == 1:
+        text = f"kcc{matches[0].lstrip('0')}"
+    return _KCC_NAME_INDEX.get(text)
 
 
 def calibrate_kcc_priors_from_toxcast(
@@ -41,50 +37,42 @@ def calibrate_kcc_priors_from_toxcast(
     mapping_assay_column: str = "assay",
     mapping_kcc_column: str = "kcc_id",
 ) -> dict[str, tuple[float, ...]]:
-    """Build per-chemical KCC priors from ToxCast hit calls and an assay→KCC mapping.
+    """Build per-chemical KCC priors from ToxCast hit calls and an assay-to-KCC mapping.
 
-    For each chemical, the KCCi prior is the fraction of mapped assays
-    (assay→KCCi) that registered a hit. KCCs with no mapped assays default to
-    0.0. The result is a dict suitable for use as the ``archetype_kcc`` field
-    of a :class:`CalibrationBundle`, with chemical identifiers acting as
-    archetype names.
+    Each prior is the mean of the mapped hit calls, which must be finite
+    and in [0, 1]. Repeated assay-KCC pairs count once. Unmapped KCCs
+    default to 0.0. Chemical identifiers become archetype names.
     """
     if toxcast_bundle.metadata.get("adapter") != "toxcast":
         raise ValueError("calibrate_kcc_priors_from_toxcast expects a ToxCast adapter bundle")
-    data = toxcast_bundle.data.copy()
-    missing = {chemical_column, assay_column, hitcall_column} - set(data.columns)
-    if missing:
-        raise KeyError(f"ToxCast bundle missing required columns: {sorted(missing)}")
-
-    if isinstance(mapping, pd.DataFrame):
-        mmap = mapping.copy()
-    else:
-        mmap = read_local_table(mapping)
-    map_missing = {mapping_assay_column, mapping_kcc_column} - set(mmap.columns)
-    if map_missing:
-        raise KeyError(f"mapping missing required columns: {sorted(map_missing)}")
-
-    mmap = mmap[[mapping_assay_column, mapping_kcc_column]].rename(
-        columns={mapping_assay_column: "_assay", mapping_kcc_column: "_kcc"}
+    data = calibration_table(
+        toxcast_bundle.data,
+        source="ToxCast bundle",
+        keys=(chemical_column, assay_column),
+        value=hitcall_column,
     )
-    mmap["_kcc_index"] = mmap["_kcc"].map(_resolve_kcc_index)
-    mmap = mmap.dropna(subset=["_kcc_index"]).copy()
-    mmap["_kcc_index"] = mmap["_kcc_index"].astype(int)
-    if mmap.empty:
-        raise ValueError("no rows in mapping resolve to a recognised KCC index")
+    data.columns = ["chemical", "assay", "hit"]
+    if not data["hit"].between(0.0, 1.0).all():
+        raise ValueError(f"ToxCast bundle column {hitcall_column!r} must contain values in [0, 1]")
 
-    data = data.rename(
-        columns={chemical_column: "_chem", assay_column: "_assay", hitcall_column: "_hit"}
-    )
-    data["_hit"] = pd.to_numeric(data["_hit"], errors="coerce").fillna(0.0).clip(0.0, 1.0)
-    merged = data.merge(mmap[["_assay", "_kcc_index"]], on="_assay", how="inner")
+    targets = calibration_table(mapping, source="mapping", keys=(mapping_assay_column, mapping_kcc_column))
+    targets.columns = ["assay", "kcc"]
+    indices = targets["kcc"].map(_resolve_kcc_index)
+    if indices.isna().any():
+        invalid = targets.loc[indices.isna(), "kcc"].iloc[0]
+        raise ValueError(f"mapping column {mapping_kcc_column!r} has unrecognised KCC identifier {invalid!r}")
+    targets["kcc"] = indices.astype(int)
+    merged = data.merge(targets.drop_duplicates(), on="assay", how="inner")
     if merged.empty:
         raise ValueError("no assays shared between ToxCast bundle and mapping")
 
-    priors: dict[str, tuple[float, ...]] = {}
-    for chem, sub in merged.groupby("_chem"):
-        vec = np.zeros(len(KCC_NAMES), dtype=float)
-        for idx, sub2 in sub.groupby("_kcc_index"):
-            vec[int(idx)] = float(sub2["_hit"].mean())
-        priors[str(chem)] = tuple(float(np.clip(v, 0.0, 1.0)) for v in vec)
-    return priors
+    priors = (
+        merged.groupby(["chemical", "kcc"], observed=True)["hit"]
+        .mean()
+        .unstack(fill_value=0.0)
+        .reindex(columns=range(len(KCC_NAMES)), fill_value=0.0)
+    )
+    priors.index = priors.index.map(str)
+    if not priors.index.is_unique:
+        raise ValueError(f"ToxCast column {chemical_column!r} contains identifiers that collide as text")
+    return {chemical: tuple(row) for chemical, *row in priors.itertuples(name=None)}

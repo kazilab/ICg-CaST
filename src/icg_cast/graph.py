@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
-import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import networkx as nx
+import numpy as np
+import pandas as pd
 
 from ._branding import GRAPH_EDGES_JSON_FILENAME, GRAPH_GRAPHML_FILENAME
+from .calibration.graph_enrichment import _apply_graph_calibration
 
 if TYPE_CHECKING:
     from .calibration.bundle import CalibrationBundle
@@ -64,50 +66,30 @@ def build_theory_graph(calibration: CalibrationBundle | None = None) -> nx.DiGra
     )
 
     if calibration is not None:
-        if calibration.graph_edges:
-            skipped = 0
-            for row in calibration.graph_edges:
-                src = str(row.get("source"))
-                tgt = str(row.get("target"))
-                if not src or not tgt or src == "None" or tgt == "None":
-                    skipped += 1
-                    continue
-                attrs = {k: v for k, v in row.items() if k not in {"source", "target"}}
-                attrs.setdefault("source_name", "AOP-Wiki")
-                for node in (src, tgt):
-                    if node not in graph:
-                        graph.add_node(node, node_type="enriched", source_name="AOP-Wiki")
-                graph.add_edge(src, tgt, **attrs)
-            if skipped:
-                warnings.warn(
-                    f"skipped {skipped}/{len(calibration.graph_edges)} calibration "
-                    "graph edges with missing or null source/target endpoints",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-        if calibration.graph_node_attributes:
-            for node, attrs in calibration.graph_node_attributes.items():
-                if node not in graph:
-                    graph.add_node(node, node_type="enriched", source_name="AOP-DB")
-                graph.nodes[node].update(dict(attrs))
-                graph.nodes[node].setdefault("source_name", "AOP-DB")
-        if calibration.provenance:
-            graph.graph["provenance"] = dict(calibration.provenance)
+        return _apply_graph_calibration(graph, calibration)
     return graph
 
 
 def _graphml_safe_copy(graph: nx.DiGraph) -> nx.DiGraph:
-    """Return a copy of ``graph`` with dict/list attributes JSON-encoded.
-
-    GraphML only supports scalar attribute types, so nested provenance dicts
-    attached to the graph or to nodes/edges are serialised to JSON strings.
-    """
+    """Omit missing attributes and encode nested metadata on an export-only copy."""
     safe = graph.copy()
 
     def encode(attrs: dict[str, object]) -> None:
         for key, value in list(attrs.items()):
+            # NetworkX uses these two graph-level mappings to write defaults.
+            if attrs is safe.graph and key in {"node_default", "edge_default"}:
+                continue
+            if pd.api.types.is_scalar(value) and pd.isna(value):
+                del attrs[key]
+                continue
+            if isinstance(value, np.generic):
+                value = value.item()
             if isinstance(value, dict | list | tuple | set):
                 attrs[key] = json.dumps(value, default=str)
+            elif type(value) in (str, bool, int, float):
+                attrs[key] = value
+            else:
+                attrs[key] = str(value)
 
     encode(safe.graph)
     for _, attrs in safe.nodes(data=True):
@@ -117,7 +99,9 @@ def _graphml_safe_copy(graph: nx.DiGraph) -> nx.DiGraph:
     return safe
 
 
-def export_graph(graph: nx.DiGraph, outdir: str | Path, formats: tuple[str, ...] = ("graphml", "json")) -> dict[str, Path]:
+def export_graph(
+    graph: nx.DiGraph, outdir: str | Path, formats: tuple[str, ...] = ("graphml", "json")
+) -> dict[str, Path]:
     """Export graph files and return a mapping from format to written path."""
     output_dir = Path(outdir)
     output_dir.mkdir(parents=True, exist_ok=True)

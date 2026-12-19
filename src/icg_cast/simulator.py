@@ -2,7 +2,7 @@
 
 Every numeric coefficient used here is sourced from the coefficient
 registry — see :mod:`icg_cast.coefficients` and
-``materials/coefficient_cards.yaml``. There are no inline numeric
+``icg_cast/data/coefficient_cards.yaml``. There are no inline numeric
 literals in the qAOP dynamics, susceptibility distributions, or
 cohort-sampling code below; the only literals that remain are
 mathematical constants (zero, one, two-times-pi) and the state-name
@@ -11,7 +11,6 @@ prefixes used to label DataFrame columns.
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -20,15 +19,10 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit
 
-from .coefficients import (
-    clear_registry_derived_caches,
-    register_registry_derived_cache,
-    sampled_registry,
-    use_registry,
-)
 from .coefficients import registry as _registry
+from .coefficients import registry_derived_cache, sampled_registry, use_registry
 from .config import SimConfig
-from .constants import ARCHETYPE_KCC, ARCHETYPE_ORDER, KCC_NAMES, STATE_NAMES
+from .constants import ARCHETYPE_ORDER, KCC_NAMES, STATE_NAMES
 from .omics import generate_omics
 from .signatures import make_signature_profiles
 
@@ -37,7 +31,7 @@ if TYPE_CHECKING:
 
 
 # ----------------------------------------------------------------------
-# Coefficient namespaces (populated once from the registry, then cached)
+# Coefficient namespaces cached by active registry
 # ----------------------------------------------------------------------
 
 
@@ -272,21 +266,21 @@ _SUS_FIELD_MAP: tuple[tuple[str, str], ...] = (
 )
 
 
-@functools.cache
+@registry_derived_cache
 def _dyn() -> _DynamicsCoefficients:
     """Materialise the qAOP-dynamics coefficient bundle from the active registry."""
     g = _registry().get
     return _DynamicsCoefficients(**{attr: g(key) for attr, key in _DYN_FIELD_MAP})
 
 
-@functools.cache
+@registry_derived_cache
 def _sus() -> _SusceptibilityCoefficients:
     """Materialise the susceptibility-distribution bundle from the active registry."""
     g = _registry().get
     return _SusceptibilityCoefficients(**{attr: g(key) for attr, key in _SUS_FIELD_MAP})
 
 
-@functools.cache
+@registry_derived_cache
 def _arch() -> _ArchetypeCoefficients:
     r = _registry()
     return _ArchetypeCoefficients(
@@ -295,17 +289,12 @@ def _arch() -> _ArchetypeCoefficients:
     )
 
 
-register_registry_derived_cache(_dyn.cache_clear)
-register_registry_derived_cache(_sus.cache_clear)
-register_registry_derived_cache(_arch.cache_clear)
-
-
-def _clear_coefficient_caches() -> None:
-    """Clear every cache derived from the active coefficient registry."""
-    clear_registry_derived_caches()
-
-
-def _active_archetype_table() -> dict[str, tuple[float, ...]]:
+def _active_archetype_table(calibration: CalibrationBundle | None = None) -> dict[str, tuple[float, ...]]:
+    """Use calibrated KCC vectors when supplied, otherwise the active registry."""
+    if calibration is not None:
+        calibrated = calibration.archetype_kcc_arrays()
+        if calibrated is not None:
+            return calibrated
     r = _registry()
     names: list[str] = []
     for card_name in r.names():
@@ -329,7 +318,7 @@ def sample_archetype(
     archetype_table: Mapping[str, tuple[float, ...]] | None = None,
 ) -> str:
     """Sample an exposure archetype from the default or user-supplied prior."""
-    table = archetype_table if archetype_table is not None else ARCHETYPE_KCC
+    table = archetype_table if archetype_table is not None else _active_archetype_table()
     archetypes = list(table.keys())
     a = _arch()
     if prior is None:
@@ -359,7 +348,7 @@ def noisy_kcc_vector(
     archetype_table: Mapping[str, tuple[float, ...]] | None = None,
 ) -> np.ndarray:
     """Return a noisy 10-dimensional KCC vector clipped to ``[0, 1]``."""
-    table = archetype_table if archetype_table is not None else ARCHETYPE_KCC
+    table = archetype_table if archetype_table is not None else _active_archetype_table()
     if archetype not in table:
         raise KeyError(f"archetype not in KCC table: {archetype!r}")
     base = np.array(table[archetype], dtype=float)
@@ -593,7 +582,7 @@ def simulate_state_trajectory(
     """Run the qAOP-like latent-state recurrence for one synthetic subject.
 
     All coefficients are sourced from the coefficient registry; see
-    ``materials/coefficient_cards.yaml`` for provenance.
+    ``icg_cast/data/coefficient_cards.yaml`` for provenance.
     """
     if not isinstance(months, int) or isinstance(months, bool) or months <= 0:
         raise ValueError("months must be a positive integer")
@@ -783,24 +772,12 @@ def simulate_cohort(
     """
     cfg.validate()
     if cfg.coefficient_mode == "point":
-        _clear_coefficient_caches()
-        try:
-            return _simulate_cohort_impl(cfg, calibration=calibration, coefficient_seed=-1)
-        finally:
-            _clear_coefficient_caches()
+        return _simulate_cohort_impl(cfg, calibration=calibration, coefficient_seed=-1)
 
     coefficient_seed = cfg.resolved_coefficient_seed()
     sampled = sampled_registry(seed=coefficient_seed)
     with use_registry(sampled):
-        _clear_coefficient_caches()
-        try:
-            return _simulate_cohort_impl(
-                cfg,
-                calibration=calibration,
-                coefficient_seed=coefficient_seed,
-            )
-        finally:
-            _clear_coefficient_caches()
+        return _simulate_cohort_impl(cfg, calibration=calibration, coefficient_seed=coefficient_seed)
 
 
 def _simulate_cohort_impl(
@@ -830,11 +807,7 @@ def _simulate_cohort_impl_python(
 ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     rng = np.random.default_rng(cfg.seed)
     sig_labels, sig_profiles = make_signature_profiles(calibration=calibration)
-    archetype_table: Mapping[str, tuple[float, ...]] = (
-        calibration.archetype_kcc_arrays()
-        if calibration is not None
-        else _active_archetype_table()
-    )
+    archetype_table = _active_archetype_table(calibration)
     rows: list[dict[str, float | int | str]] = []
     trajectories: dict[str, pd.DataFrame] = {}
     r = _registry()
@@ -1066,11 +1039,7 @@ def _simulate_cohort_impl_vectorized(
 ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     rng = np.random.default_rng(cfg.seed)
     sig_labels, sig_profiles = make_signature_profiles(calibration=calibration)
-    archetype_table: Mapping[str, tuple[float, ...]] = (
-        calibration.archetype_kcc_arrays()
-        if calibration is not None
-        else _active_archetype_table()
-    )
+    archetype_table = _active_archetype_table(calibration)
     r = _registry()
     high_risk_quantile = r.get("cohort.high_risk_quantile")
     n_archetypes_to_retain = len(ARCHETYPE_ORDER)

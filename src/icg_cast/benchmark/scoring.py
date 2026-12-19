@@ -29,8 +29,10 @@ class BenchmarkResult:
     intervention_conformity: dict[str, float] = field(default_factory=dict)
     cross_host_generalization: dict[str, float] = field(default_factory=dict)
     notes: str = ""
+    benchmark_identity: dict[str, object] = field(default_factory=dict)
 
     def to_row(self) -> dict[str, object]:
+        """Flatten scores and any recorded benchmark identity for CSV export."""
         out: dict[str, object] = {
             "variant_name": self.variant_name,
             "variant_hash": self.variant_hash,
@@ -47,6 +49,8 @@ class BenchmarkResult:
                 out[f"{prefix}__{k}"] = v
         if self.notes:
             out["notes"] = self.notes
+        if self.benchmark_identity:
+            out.update({f"identity__{key}": value for key, value in self.benchmark_identity.items()})
         return out
 
     def to_dict(self) -> dict[str, object]:
@@ -56,16 +60,16 @@ class BenchmarkResult:
 def score_summary(result: BenchmarkResult) -> dict[str, float]:
     """Compact, human-readable per-task summary.
 
-    Each task is summarised by one signed scalar:
+    The headline metrics are:
 
     - risk_prediction -> auroc
     - latent_recovery -> r2_mean
     - intervention_conformity -> conformity_score
     - cross_host_generalization -> auroc_target (and transfer_gap)
 
-    A composite arithmetic mean of (auroc, r2_mean, conformity_score) is also
-    reported under `composite` for ranking convenience. It is NOT the
-    canonical metric and should never be reported in isolation.
+    `composite` averages the finite values among AUROC, mean R² and conformity.
+    Compare it only for models evaluated on the same set of tasks. Report
+    the individual task metrics alongside it.
     """
     auroc = float(result.risk_prediction.get("auroc", np.nan))
     r2_mean = float(result.latent_recovery.get("r2_mean", np.nan))
@@ -110,7 +114,10 @@ def run_benchmark(
     on `latent_recovery` or `intervention_conformity` and should leave those
     empty.
     """
+    from .identity import benchmark_identity
+
     return BenchmarkResult(
+        benchmark_identity=benchmark_identity(variant).to_dict(),
         variant_name=variant.name,
         variant_hash=variant.hash(),
         model_name=model_name,

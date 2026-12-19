@@ -5,8 +5,25 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 import numpy as np
+import pandas as pd
 
 from ..data_sources.common import DataSourceBundle
+from ..data_sources.cosmic import _context_labels, _profile_values
+
+
+def _normalized_profiles(
+    labels: list[str] | pd.Series, profiles: Mapping[str, object]
+) -> tuple[list[str], dict[str, np.ndarray]]:
+    """Validate the same 96-channel layout for local tables and saved bundles."""
+    labels = _context_labels(labels)
+    if not isinstance(profiles, Mapping) or not profiles:
+        raise ValueError("signature_profiles must map at least one signature name to a vector")
+
+    normalized = {}
+    for name, values in profiles.items():
+        arr, total = _profile_values(name, values)
+        normalized[name] = arr / total
+    return labels, normalized
 
 
 def calibrate_signatures_from_cosmic(
@@ -33,24 +50,22 @@ def calibrate_signatures_from_cosmic(
     if bundle.metadata.get("adapter") != "cosmic":
         raise ValueError("calibrate_signatures_from_cosmic expects a COSMIC adapter bundle")
     data = bundle.data
-    context_col = str(bundle.metadata["context_column"])
-    labels = [str(x) for x in data[context_col].tolist()]
-    if len(labels) != 96:
-        raise ValueError("COSMIC bundle must contain 96 contexts")
-
-    file_cols = signature_columns if signature_columns is not None else list(
-        bundle.metadata["signature_columns"]
-    )
-    profiles: dict[str, np.ndarray] = {}
-    for col in file_cols:
-        if col not in data.columns:
+    contexts = data[bundle.metadata["context_column"]]
+    available = bundle.metadata["signature_columns"]
+    columns = available if signature_columns is None else signature_columns
+    renames = name_map or {}
+    unknown = set(renames).difference(available)
+    if unknown:
+        raise KeyError(f"unknown COSMIC name map columns: {sorted(unknown)}")
+    profiles = {}
+    for col in columns:
+        if col not in available or col not in data.columns:
             raise KeyError(f"signature column not in COSMIC bundle: {col!r}")
-        values = data[col].astype(float).to_numpy()
-        if (values < 0).any():
-            raise ValueError(f"signature column {col!r} has negative values")
-        total = float(values.sum())
-        if not np.isfinite(total) or total <= 0:
-            raise ValueError(f"signature column {col!r} has non-positive total mass")
-        out_name = name_map[col] if (name_map and col in name_map) else col
-        profiles[out_name] = values / total
-    return labels, profiles
+        name = renames.get(col, col)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"invalid signature name for COSMIC column {col!r}")
+        name = name.strip()
+        if name in profiles:
+            raise ValueError(f"duplicate output signature name: {name!r}")
+        profiles[name] = data[col].to_numpy()
+    return _normalized_profiles(contexts, profiles)

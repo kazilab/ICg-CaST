@@ -1,0 +1,120 @@
+/* Streamlit supplies the theme and focus styles for native controls. */
+.stApp {
+    --icg-paper: light-dark(#fff, #172736);
+    --icg-ink: light-dark(#142f46, #ebf4fc);
+    --icg-muted: color-mix(in srgb, var(--icg-ink) 74%, var(--icg-paper));
+    --icg-line: color-mix(in srgb, var(--icg-ink) 14%, var(--icg-paper));
+    --icg-teal: light-dark(#08786f, #77e6ce);
+    --icg-wash: color-mix(in srgb, var(--icg-teal) 6%, var(--icg-paper));
+    background: color-mix(in srgb, var(--icg-ink) 4%, var(--icg-paper));
+}
+.stApp [data-testid="stHeader"] { background: transparent; }
+.stApp [data-testid="stMainBlockContainer"] {
+    max-width: 1440px;
+    padding: 3.75rem clamp(1.25rem, 5vw, 5rem) 4rem;
+}
+.icg-masthead, .icg-brand, .icg-mark {
+    display: flex;
+    align-items: center;
+}
+.icg-masthead {
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-bottom: .35rem;
+    font-size: .91rem;
+    color: var(--icg-muted);
+}
+.icg-brand { gap: .9rem; }
+.icg-brand h1 {
+    font-size: 1.8rem;
+    font-weight: 720;
+    line-height: 1.2;
+    letter-spacing: -.055rem;
+    padding: 0;
+    margin: 0 0 .2rem;
+    color: var(--icg-ink);
+}
+.icg-brand small {
+    margin-left: .25rem;
+    color: var(--icg-muted);
+    font-size: .76rem;
+    font-weight: 500;
+    letter-spacing: 0;
+    white-space: nowrap;
+}
+.icg-mark {
+    flex: none;
+    width: 3.2rem;
+    height: 3.2rem;
+    background: #103750;
+    border-radius: .95rem;
+    justify-content: center;
+    gap: 3px;
+}
+.icg-mark i { width: 4px; background: #80e7cf; height: 10px; border-radius: 2px; }
+.icg-mark i:nth-child(2) { height: 21px; transform: translateY(3px); }
+.icg-mark i:nth-child(3) { height: 29px; background: #fff; }
+.icg-mark i:nth-child(4) { height: 21px; transform: translateY(-3px); }
+.icg-notice { text-align: right; font-size: .84rem; }
+.icg-notice strong { color: var(--icg-teal); font-weight: 650; }
+.stApp [data-baseweb="tab-list"] { gap: clamp(.85rem, 2.7vw, 2.7rem); }
+.stApp [data-baseweb="tab"] { padding-inline: .12rem; min-height: 3rem; }
+.stApp [data-baseweb="tab"] p { font-size: .96rem; font-weight: 550; }
+.stApp [data-baseweb="tab"][aria-selected="true"] { color: var(--icg-teal); }
+.stApp [data-baseweb="tab-highlight"] { background-color: var(--icg-teal); height: 3px; }
+.stApp [data-baseweb="tab-panel"] { padding-top: 1.4rem; }
+.stApp :is([class*="st-key-icg_controls_"], [class*="st-key-icg_view_"]) {
+    background: var(--icg-paper);
+    border: 1px solid var(--icg-line);
+    border-radius: 1rem;
+    padding: clamp(1rem, 2vw, 1.7rem);
+    box-shadow: 0 3px 8px rgb(23 53 73 / 3%);
+}
+.stApp [class*="st-key-icg_controls_"] { gap: 1rem; }
+.stApp [class*="st-key-icg_selected_"] {
+    background: var(--icg-wash);
+    border-color: color-mix(in srgb, var(--icg-teal) 33%, var(--icg-paper));
+    border-radius: .75rem;
+}
+.stApp [data-testid="stHeading"] h3 {
+    font-size: 1.32rem;
+    font-weight: 650;
+    padding: 0;
+    letter-spacing: -.025rem;
+}
+.stApp [data-testid="stCaptionContainer"] p {
+    color: var(--icg-muted);
+    font-size: .9rem;
+    line-height: 1.5;
+}
+.stApp [data-testid="stMetricValue"] {
+    font-size: clamp(1.35rem, 2.1vw, 1.85rem);
+    font-variant-numeric: tabular-nums;
+    font-weight: 620;
+    letter-spacing: -.04rem;
+}
+.stApp [data-testid="stMetricLabel"] p { color: var(--icg-muted); }
+.stApp [data-testid="stBaseButton-primary"] {
+    background: #08786f;
+    border-color: #08786f;
+    min-height: 2.85rem;
+    color: #fff;
+}
+.stApp [data-testid="stBaseButton-primary"]:hover:enabled { background: #05615a; }
+.stApp [data-testid="stBaseButton-primary"]:disabled { opacity: .48; }
+.stApp .st-key-icg_view_handbook { max-width: 1000px; margin-inline: auto; }
+@media (max-width: 950px) {
+    .stApp [data-testid="stHorizontalBlock"]:has(> [data-testid="stColumn"] [class*="st-key-icg_controls_"])
+    > [data-testid="stColumn"] { flex: 1 1 100%; width: 100%; min-width: 100%; }
+}
+@media (max-width: 680px) {
+    .stApp [data-testid="stMainBlockContainer"] { padding: 3.3rem .85rem 2rem; }
+    .icg-masthead { font-size: .84rem; gap: .7rem; }
+    .icg-brand { gap: .65rem; }
+    .icg-brand h1 { font-size: 1.52rem; }
+    .icg-mark { width: 2.75rem; height: 2.75rem; }
+    .icg-notice { text-align: left; }
+    .icg-notice div { display: none; }
+    .stApp [data-baseweb="tab-panel"] { padding-top: .9rem; }
+}

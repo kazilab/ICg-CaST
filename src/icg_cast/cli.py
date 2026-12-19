@@ -20,8 +20,6 @@ Subcommands::
         --n 1200 --months 72
     icg-cast bench audit                   # relax one stage-2 sign at a time; CSV optional
         --cohort linear_lowhet --variant sign_constrained --seed 7
-    icg-cast bench sweep                   # delegates to scripts/bottleneck_proof_of_concept.py
-    icg-cast bench plots                   # render manuscript figures from outputs/bottleneck_v0_5/
 """
 
 from __future__ import annotations
@@ -32,41 +30,21 @@ import sys
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from time import perf_counter
 
-import numpy as np
+import joblib
 import pandas as pd
 
-from ._branding import (
-    BENCH_NAME,
-    CLI_NAME,
-    COHORT_FILENAME,
-    GRAPH_EDGES_JSON_FILENAME,
-    GRAPH_GRAPHML_FILENAME,
-    PROJECT_NAME,
-)
+from ._branding import BENCH_NAME, CLI_NAME, COHORT_FILENAME, PROJECT_NAME
 from .benchmark import dgp as _dgp
-from .benchmark import generate
-from .benchmark.conformity_bootstrap import (
-    responsive_conformity_from_table,
-    responsive_passes_from_table,
-)
-from .biology.biological_risk_equation import biological_risk_equation
-from .bottleneck import (
-    DEFAULT_BOTTLENECK_UNITS,
-    MechanismBottleneckClassifier,
-    starter_kit_latent_risk,
-)
-from .calibration import (
-    build_calibration_bundle,
-    calibrated_registry_from_bundle,
-    load_calibration_bundle,
-)
+from .benchmark import list_generator_names
+from .benchmark.identity import benchmark_context, benchmark_identity
+from .benchmark.runner import FittedBenchmark, evaluate_benchmark, fit_benchmark
+from .benchmark.runner import _omics_feature_columns as _omics_feature_columns
+from .bottleneck import make_bottleneck_variant as _make_variant  # noqa: F401 - compatibility with older scripts
+from .calibration import load_calibration_bundle
 from .coefficients import EVIDENCE_LEVELS
 from .coefficients import registry as _coeff_registry
-from .coefficients import save_registry as _save_coeff_registry
 from .config import SimConfig
-from .data_sources import calibration_provenance_payload
 from .graph import write_theory_graph
 from .interventions import (
     EXPECTED_DIRECTIONS_DGP_OVERRIDES,
@@ -75,13 +53,11 @@ from .interventions import (
     dgp_directions,
     risk_function_directions,
 )
-from .io import ensure_dir, write_cohort, write_simulation_metadata
-from .models import biological_coherence_summary, evaluate_bundle, train_baselines
-from .oracle.reference_risk_oracle import reference_risk_oracle
-from .plotting import plot_metrics, plot_trajectories
+from .io import ensure_dir
 from .simulator import simulate_cohort
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+from .workflows.baselines import run_evaluation, run_training
+from .workflows.calibration import run_calibration
+from .workflows.simulation import run_simulation
 
 # Backwards-compatible private aliases. Prefer importing the public names from
 # ``icg_cast.interventions`` directly in new code.
@@ -98,50 +74,13 @@ def _parse_csv_list(arg: str | None) -> list[str] | None:
     return [s.strip() for s in arg.split(",") if s.strip()]
 
 
-def _make_variant(
-    variant: str,
-    feature_cols: list[str],
-    bottleneck_cols: list[str],
-    seed: int,
-) -> MechanismBottleneckClassifier:
-    kwargs = dict(
-        bottleneck_units=bottleneck_cols,
-        feature_columns=feature_cols,
-        random_state=seed,
-    )
-    if variant == "v0_1":
-        return MechanismBottleneckClassifier(stage2_kind="calibrated_logistic", **kwargs)
-    if variant == "sign_constrained":
-        return MechanismBottleneckClassifier(stage2_kind="sign_constrained", **kwargs)
-    if variant == "sign_constrained_augmented":
-        return MechanismBottleneckClassifier(
-            stage2_kind="sign_constrained_augmented",
-            augment_interventions=_INTERVENTIONS,
-            augment_latent_risk_fn=starter_kit_latent_risk,
-            augment_hazard_scale=0.020,
-            augment_months=72,
-            augment_samples_per_intervention=2,
-            **kwargs,
-        )
-    raise ValueError(f"unknown MB-CNet variant: {variant!r}")
+def _report_files(paths: dict[str, Path]) -> None:
+    for label, path in paths.items():
+        print(f"wrote {label} -> {path}")
 
 
-def _omics_feature_columns(df: pd.DataFrame) -> list[str]:
-    return [
-        c for c in df.columns
-        if c.startswith(("tx_", "epi_", "sig_activity_", "kcc", "host_"))
-        or c in ("dose", "mut_total_count")
-    ]
-
-
-# ----------------------------------------------------------------------
-# core simulate / graph
-# ----------------------------------------------------------------------
-
-
-def _cmd_simulate(args: argparse.Namespace) -> int:
-    outdir = ensure_dir(args.outdir)
-    cfg = SimConfig(
+def _simulation_config(args: argparse.Namespace, outdir: Path) -> SimConfig:
+    return SimConfig(
         n=args.n,
         months=args.months,
         seed=args.seed,
@@ -151,29 +90,15 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
         coefficient_seed=args.coefficient_seed,
         simulator_backend=args.simulator_backend,
     )
-    calibration = (
-        load_calibration_bundle(args.calibration) if args.calibration is not None else None
+
+
+def _cmd_simulate(args: argparse.Namespace) -> int:
+    outdir = args.outdir
+    calibration = load_calibration_bundle(args.calibration) if args.calibration is not None else None
+    _, _, paths = run_simulation(
+        _simulation_config(args, outdir), outdir, plots=not args.no_plots, calibration=calibration
     )
-    cohort, trajectories = simulate_cohort(cfg, calibration=calibration)
-    cohort_path = write_cohort(cohort, outdir)
-    metadata_path = write_simulation_metadata(
-        cfg,
-        outdir,
-        extra={
-            "n_trajectories_retained": len(trajectories),
-            "synthetic_only": True,
-            "calibration_sources": (
-                sorted(calibration.provenance) if calibration is not None else []
-            ),
-        },
-    )
-    trajectory_plot = None
-    if not getattr(args, "no_plots", False):
-        trajectory_plot = plot_trajectories(trajectories, outdir)
-    print(f"wrote cohort -> {cohort_path}")
-    print(f"wrote metadata -> {metadata_path}")
-    if trajectory_plot is not None:
-        print(f"wrote trajectory plot -> {trajectory_plot}")
+    _report_files(paths)
     return 0
 
 
@@ -190,8 +115,9 @@ def _cmd_graph(args: argparse.Namespace) -> int:
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
-    outdir = ensure_dir(args.outdir)
-    bundle = build_calibration_bundle(
+    bundle, coefficient_summary, paths = run_calibration(
+        output_dir=args.outdir,
+        apply_coefficients=args.apply_coefficients,
         cosmic_path=args.cosmic,
         cosmic_signature_columns=_parse_csv_list(args.cosmic_signatures),
         cosmic_name_map=_parse_kv_pairs(args.cosmic_name_map),
@@ -210,27 +136,6 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         aopdb_path=args.aopdb,
         aopdb_table=args.aopdb_table,
     )
-    bundle_path = outdir / "calibration_bundle.json"
-    bundle.save(bundle_path)
-    provenance_path = outdir / "calibration_provenance.json"
-    coefficient_summary = None
-    coefficient_path = None
-    if args.apply_coefficients:
-        calibrated, coefficient_summary = calibrated_registry_from_bundle(
-            _coeff_registry(),
-            bundle,
-        )
-        coefficient_path = _save_coeff_registry(
-            calibrated,
-            outdir / "calibrated_coefficients.yaml",
-        )
-    provenance_payload = calibration_provenance_payload(
-        bundle.provenance,
-        coefficient_updates=coefficient_summary,
-    )
-    provenance_path.write_text(
-        json.dumps(provenance_payload, indent=2) + "\n", encoding="utf-8"
-    )
     summary = {
         "calibration_sources": sorted(bundle.provenance),
         "signature_profiles": list((bundle.signature_profiles or {}).keys()),
@@ -246,10 +151,7 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
         },
     }
     print(json.dumps(summary, indent=2))
-    print(f"wrote calibration bundle -> {bundle_path}")
-    print(f"wrote calibration provenance -> {provenance_path}")
-    if coefficient_path is not None:
-        print(f"wrote calibrated coefficients -> {coefficient_path}")
+    _report_files(paths)
     return 0
 
 
@@ -263,8 +165,12 @@ def _parse_kv_pairs(arg: str | None) -> dict[str, str] | None:
             continue
         if "=" not in item:
             raise ValueError(f"expected key=value pairs, got {item!r}")
-        key, value = item.split("=", 1)
-        out[key.strip()] = value.strip()
+        key, value = (part.strip() for part in item.split("=", 1))
+        if not key or not value:
+            raise ValueError("COSMIC name map requires a non-empty column and signature name")
+        if key in out:
+            raise ValueError(f"duplicate COSMIC name map entry for {key!r}")
+        out[key] = value
     return out
 
 
@@ -287,13 +193,13 @@ def _cmd_coeffs_list(args: argparse.Namespace) -> int:
                 "source": c.source,
             }
         )
-    if not rows:
+    if args.json:
+        print(json.dumps(rows, indent=2, allow_nan=False))
+    elif not rows:
         print("(no coefficient cards match the filter)")
         return 0
-    df = pd.DataFrame(rows)
-    if args.json:
-        print(json.dumps(rows, indent=2))
     else:
+        df = pd.DataFrame(rows)
         with pd.option_context("display.max_rows", None, "display.max_colwidth", 80):
             print(df.to_string(index=False))
     print(
@@ -329,192 +235,73 @@ def _cmd_coeffs_sensitivity(args: argparse.Namespace) -> int:
         seed=args.seed,
         outdir=args.outdir,
     )
-    names = _parse_csv_list(args.coefficients)
-    table = run_coefficient_sensitivity_audit(
-        simulate_cohort,
-        cfg,
-        coefficients_to_test=names,
-        output_dir=args.outdir,
-        n_samples=args.n,
-    )
-    print(f"wrote sensitivity rows -> {Path(args.outdir) / 'coefficient_sensitivity.csv'}")
-    print(f"wrote sensitivity heatmap -> {Path(args.outdir) / 'coefficient_sensitivity_heatmap.png'}")
-    print(f"wrote coefficient flags -> {Path(args.outdir) / 'coefficient_flags.csv'}")
-    print(f"audited {table['coefficient'].nunique() if len(table) else 0} coefficients")
+    try:
+        table = run_coefficient_sensitivity_audit(
+            simulate_cohort,
+            cfg,
+            coefficients_to_test=_parse_csv_list(args.coefficients),
+            output_dir=args.outdir,
+            n_samples=args.n,
+        )
+    except ValueError as exc:
+        print(f"coeffs sensitivity: {exc}", file=sys.stderr)
+        return 2
+    _report_files({
+        "sensitivity rows": args.outdir / "coefficient_sensitivity.csv",
+        "sensitivity heatmap": args.outdir / "coefficient_sensitivity_heatmap.png",
+        "coefficient flags": args.outdir / "coefficient_flags.csv",
+    })
+    print(f"audited {table['coefficient'].nunique()} coefficients")
     return 0
 
 
-def _write_model_card(
-    outdir: Path,
-    bundle: dict[str, object],
-    metrics: pd.DataFrame,
-    coherence: pd.DataFrame | None = None,
-) -> Path:
-    best = metrics.iloc[0].to_dict() if len(metrics) else {}
-    coherence_score = None
-    if coherence is not None and len(coherence):
-        coherence_score = coherence["biological_coherence_score"].iloc[0]
-    lines = [
-        f"# {PROJECT_NAME} Baseline Model Card",
-        "",
-        "## Intended Use",
-        "Synthetic theory-development experiments only.",
-        "",
-        "## Prohibited Use",
-        "Do not use this model for clinical, individual-risk, environmental safety, or regulatory decisions.",
-        "",
-        "## Training Data",
-        f"Synthetic {PROJECT_NAME} cohort generated under explicit simulation assumptions.",
-        "",
-        "## Model",
-        f"- model: {bundle.get('model_name')}",
-        f"- feature set: {bundle.get('feature_set')}",
-        f"- number of features: {len(bundle.get('feature_columns', []))}",
-        f"- seed: {bundle.get('seed')}",
-        f"- package version: {bundle.get('package_version')}",
-        "",
-        "## Best Held-Out Metrics From Training",
-        f"- ROC AUC: {best.get('roc_auc', float('nan'))}",
-        f"- average precision: {best.get('average_precision', float('nan'))}",
-        f"- Brier score: {best.get('brier_score', float('nan'))}",
-    ]
-    if coherence_score is not None:
-        lines.extend(["", "## Counterfactual Coherence", f"- biological coherence score: {coherence_score}"])
-    path = outdir / "model_card.md"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
-
-
 def _cmd_train(args: argparse.Namespace) -> int:
-    import joblib
-
-    outdir = ensure_dir(args.outdir)
-    cohort = pd.read_csv(args.cohort)
-    metrics, importance, counterfactual, bundle = train_baselines(
-        cohort,
-        seed=args.seed,
-        target=args.target,
-        test_size=args.test_size,
+    trained = run_training(
+        pd.read_csv(args.cohort), args.outdir,
+        seed=args.seed, target=args.target, test_size=args.test_size, plots=not args.no_plots,
     )
-
-    metrics_path = outdir / "model_metrics.csv"
-    importance_path = outdir / "permutation_importance.csv"
-    counterfactual_path = outdir / "counterfactual_tests.csv"
-    bundle_path = outdir / "model_bundle.joblib"
-    coherence = biological_coherence_summary(counterfactual)
-    coherence_path = outdir / "biological_coherence.csv"
-
-    metrics.to_csv(metrics_path, index=False)
-    importance.to_csv(importance_path, index=False)
-    counterfactual.to_csv(counterfactual_path, index=False)
-    coherence.to_csv(coherence_path, index=False)
-    joblib.dump(bundle, bundle_path)
-    card_path = _write_model_card(outdir, bundle, metrics, coherence)
-    plot_path = None
-    if not args.no_plots:
-        plot_path = plot_metrics(metrics, outdir)
-
-    print(f"wrote metrics -> {metrics_path}")
-    print(f"wrote importance -> {importance_path}")
-    print(f"wrote counterfactuals -> {counterfactual_path}")
-    print(f"wrote biological coherence -> {coherence_path}")
-    print(f"wrote model bundle -> {bundle_path}")
-    print(f"wrote model card -> {card_path}")
-    if plot_path is not None:
-        print(f"wrote plot -> {plot_path}")
+    _report_files(trained.paths)
     return 0
 
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
-    import joblib
-
-    outdir = ensure_dir(args.outdir)
-    cohort = pd.read_csv(args.cohort)
-    bundle = joblib.load(args.model)
-    metrics, calibration, counterfactual, coherence = evaluate_bundle(
-        cohort,
-        bundle,
-        use_heldout=not args.full_cohort,
+    result = run_evaluation(
+        pd.read_csv(args.cohort), joblib.load(args.model), args.outdir,
+        full_cohort=args.full_cohort,
     )
-
-    metrics_path = outdir / "evaluation_metrics.csv"
-    calibration_path = outdir / "calibration_metrics.csv"
-    counterfactual_path = outdir / "counterfactual_tests.csv"
-    coherence_path = outdir / "biological_coherence.csv"
-    metrics.to_csv(metrics_path, index=False)
-    calibration.to_csv(calibration_path, index=False)
-    counterfactual.to_csv(counterfactual_path, index=False)
-    coherence.to_csv(coherence_path, index=False)
-    card_path = _write_model_card(outdir, bundle, metrics, coherence)
-
-    print(f"wrote evaluation metrics -> {metrics_path}")
-    print(f"wrote calibration -> {calibration_path}")
-    print(f"wrote counterfactuals -> {counterfactual_path}")
-    print(f"wrote biological coherence -> {coherence_path}")
-    print(f"wrote model card -> {card_path}")
+    _report_files(result.paths)
     return 0
 
 
 def _cmd_make_demo(args: argparse.Namespace) -> int:
-    """Run the complete reproducible demo workflow in one command."""
+    """Run the same steps as the separate CLI commands, with a single model fit."""
     outdir = ensure_dir(args.outdir, fallback_prefix="icg-cast-demo-")
-    simulate_args = argparse.Namespace(
-        n=args.n,
-        months=args.months,
-        seed=args.seed,
-        event_hazard_scale=args.event_hazard_scale,
-        coefficient_mode=args.coefficient_mode,
-        coefficient_seed=args.coefficient_seed,
-        simulator_backend=args.simulator_backend,
-        outdir=outdir,
-        no_plots=args.no_plots,
-        calibration=None,
-    )
-    train_args = argparse.Namespace(
-        cohort=outdir / COHORT_FILENAME,
-        outdir=outdir,
-        seed=args.seed,
-        target=args.target,
-        test_size=args.test_size,
-        no_plots=args.no_plots,
-    )
-    evaluate_args = argparse.Namespace(
-        cohort=outdir / COHORT_FILENAME,
-        model=outdir / "model_bundle.joblib",
-        outdir=outdir,
-        full_cohort=False,
-    )
-    graph_args = argparse.Namespace(outdir=outdir)
-
     print("[make-demo] simulate")
-    _cmd_simulate(simulate_args)
+    _, _, simulation_paths = run_simulation(
+        _simulation_config(args, outdir), outdir, plots=not args.no_plots
+    )
+    _report_files(simulation_paths)
     print("[make-demo] train")
-    _cmd_train(train_args)
+    # Read the exported CSV just as a separate 'train' invocation would.
+    trained = run_training(
+        pd.read_csv(simulation_paths["cohort"]), outdir, seed=args.seed, target=args.target,
+        test_size=args.test_size, plots=not args.no_plots, evaluate=True,
+    )
+    _report_files(trained.paths)
     print("[make-demo] evaluate")
-    _cmd_evaluate(evaluate_args)
+    assert trained.evaluation is not None
+    _report_files(trained.evaluation.paths)
     print("[make-demo] graph")
-    _cmd_graph(graph_args)
-
-    expected_outputs = [
-        COHORT_FILENAME,
-        "simulation_metadata.json",
-        "model_metrics.csv",
-        "permutation_importance.csv",
-        "model_bundle.joblib",
-        "model_card.md",
-        "evaluation_metrics.csv",
-        "calibration_metrics.csv",
-        "counterfactual_tests.csv",
-        "biological_coherence.csv",
-        GRAPH_GRAPHML_FILENAME,
-        GRAPH_EDGES_JSON_FILENAME,
-    ]
+    graph_paths = write_theory_graph(outdir)
+    _report_files(graph_paths)
+    outputs = [simulation_paths, trained.paths, trained.evaluation.paths, graph_paths]
+    steps = ["simulate", "train", "evaluate", "graph"]
     if not args.no_plots:
-        expected_outputs.extend(["example_state_trajectories.png", "modality_auc.png"])
+        steps.append("plots")
     manifest = {
         "command": f"{CLI_NAME} make-demo",
         "synthetic_only": True,
-        "steps": ["simulate", "train", "evaluate", "graph", "plots"],
+        "steps": steps,
         "parameters": {
             "n": args.n,
             "months": args.months,
@@ -527,7 +314,7 @@ def _cmd_make_demo(args: argparse.Namespace) -> int:
             "test_size": args.test_size,
             "plots": not args.no_plots,
         },
-        "outputs": {name: str(outdir / name) for name in expected_outputs if (outdir / name).exists()},
+        "outputs": {path.name: str(path) for files in outputs for path in files.values()},
     }
     manifest_path = outdir / "demo_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -550,20 +337,26 @@ def _cmd_bench_list(_args: argparse.Namespace) -> int:
             "archetype_mode": v.archetype_mode,
             "host_heterogeneity": v.host_heterogeneity,
             "observability": v.observability,
-            "hash": v.hash()[:10],
+            "hash": v.hash(),
         })
     print(pd.DataFrame(rows).to_string(index=False))
     return 0
 
 
+@benchmark_context()
 def _cmd_bench_info(args: argparse.Namespace) -> int:
     v = _dgp.load_variant(args.name)
     print(json.dumps(asdict(v), indent=2))
     print()
-    print(f"hash (sha256, first 10): {v.hash()[:10]}")
+    print(f"variant config hash (sha256, first 12): {v.hash()}")
+    identity = benchmark_identity(v)
+    print("benchmark identity:")
+    for key, value in identity.to_dict().items():
+        print(f"  {key:<28} {value}")
     print("DGP-expected intervention directions (vs prior):")
-    for k, prior in _EXPECTED_DIRECTIONS_PRIOR.items():
-        dgp_v = _dgp_directions(v.name)[k]
+    directions = dgp_directions(v.name)
+    for k, prior in EXPECTED_DIRECTIONS_PRIOR.items():
+        dgp_v = directions[k]
         flag = "  (flipped vs prior)" if dgp_v != prior else ""
         print(f"  {k:<36} prior={prior:+d}  dgp={dgp_v:+d}{flag}")
     return 0
@@ -574,136 +367,45 @@ def _cmd_bench_info(args: argparse.Namespace) -> int:
 # ----------------------------------------------------------------------
 
 
+def _fit_benchmark(args: argparse.Namespace) -> FittedBenchmark:
+    return fit_benchmark(
+        cohort_name=args.cohort,
+        variant_name=args.variant,
+        seed=args.seed,
+        n=args.n,
+        months=args.months,
+        test_size=args.test_size,
+    )
+
+
 def _cmd_bench_run(args: argparse.Namespace) -> int:
-    from sklearn.metrics import (
-        average_precision_score,
-        brier_score_loss,
-        roc_auc_score,
+    summary, _, intervention = evaluate_benchmark(
+        _fit_benchmark(args), responsive_threshold=args.responsive_threshold
     )
-    from sklearn.model_selection import train_test_split
-
-    total_t0 = perf_counter()
-    generate_t0 = perf_counter()
-    df, _ = generate(args.cohort, n=args.n, months=args.months, seed=args.seed)
-    generate_seconds = perf_counter() - generate_t0
-    feat = _omics_feature_columns(df)
-    bcols = [c for c in DEFAULT_BOTTLENECK_UNITS if c in df.columns]
-    X = df[feat].copy()
-    S = df[bcols].copy()
-    y = df["future_cancer_transition_event"].astype(int).to_numpy()
-    idx = np.arange(len(df))
-    tr, te = train_test_split(idx, test_size=args.test_size, stratify=y, random_state=args.seed)
-
-    mb = _make_variant(args.variant, feat, bcols, seed=args.seed)
-    fit_t0 = perf_counter()
-    mb.fit(X.iloc[tr].join(S.iloc[tr]), y[tr])
-    fit_seconds = perf_counter() - fit_t0
-    predict_t0 = perf_counter()
-    proba = mb.predict_proba(X.iloc[te])[:, 1]
-    predict_seconds = perf_counter() - predict_t0
-
-    auroc = float(roc_auc_score(y[te], proba))
-    auprc = float(average_precision_score(y[te], proba))
-    brier = float(brier_score_loss(y[te], proba))
-
-    rec = mb.score_recovery(X.iloc[te], S.iloc[te])
-    r2_mean = float(rec["recovery_r2"].mean())
-
-    prior_conf, prior_tab = mb.score_intervention_conformity(
-        X.iloc[te], interventions=_INTERVENTIONS, expected_directions=_EXPECTED_DIRECTIONS_PRIOR,
-        responsive_threshold=args.responsive_threshold,
-    )
-    dgp_dirs = _dgp_directions(args.cohort)
-    dgp_conf, dgp_tab = mb.score_intervention_conformity(
-        X.iloc[te], interventions=_INTERVENTIONS, expected_directions=dgp_dirs,
-        responsive_threshold=args.responsive_threshold,
-    )
-    oracle_dirs = _risk_function_directions(S.iloc[te], _INTERVENTIONS, reference_risk_oracle)
-    oracle_conf, oracle_tab = mb.score_intervention_conformity(
-        X.iloc[te], interventions=_INTERVENTIONS, expected_directions=oracle_dirs,
-        responsive_threshold=args.responsive_threshold,
-    )
-    biology_dirs = _risk_function_directions(S.iloc[te], _INTERVENTIONS, biological_risk_equation)
-    biology_conf, biology_tab = mb.score_intervention_conformity(
-        X.iloc[te], interventions=_INTERVENTIONS, expected_directions=biology_dirs,
-        responsive_threshold=args.responsive_threshold,
-    )
-    deltas = prior_tab["mean_risk_change"].to_numpy(dtype=float)
-    expected_dgp = np.array([dgp_dirs[i] for i in prior_tab["intervention"]], dtype=int)
-    responsive_dgp = responsive_conformity_from_table(
-        deltas,
-        expected_dgp,
-        threshold=args.responsive_threshold,
-    )
-
-    print(json.dumps({
-        "cohort": args.cohort, "variant": args.variant, "seed": args.seed,
-        "n_train": int(len(tr)), "n_test": int(len(te)),
-        "auroc": auroc, "auprc": auprc, "brier": brier,
-        "recovery_r2_mean": r2_mean,
-        "prior_conformity":          float(prior_conf),
-        "dgp_conformity":            float(dgp_conf),
-        "oracle_conformity":         float(oracle_conf),
-        "biology_conformity":        float(biology_conf),
-        "responsive_dgp_conformity": responsive_dgp,
-        "wall_clock_seconds": {
-            "generate": generate_seconds,
-            "fit": fit_seconds,
-            "predict": predict_seconds,
-            "total": perf_counter() - total_t0,
-        },
-    }, indent=2))
+    print(json.dumps(summary, indent=2))
     if args.write_intervention_csv is not None:
-        merged = prior_tab.rename(columns={
-            "passed_directionality": "passes_prior",
-            "expected_direction":    "expected_direction_prior",
-        }).copy()
-        merged["passes_dgp"]               = dgp_tab["passed_directionality"].to_numpy()
-        merged["expected_direction_dgp"]   = expected_dgp
-        merged["passes_oracle"]            = oracle_tab["passed_directionality"].to_numpy()
-        merged["expected_direction_oracle"] = [oracle_dirs[i] for i in merged["intervention"]]
-        merged["passes_biology"]           = biology_tab["passed_directionality"].to_numpy()
-        merged["expected_direction_biology"] = [biology_dirs[i] for i in merged["intervention"]]
-        merged["responsive_dgp"]           = responsive_passes_from_table(
-            deltas,
-            expected_dgp,
-            threshold=args.responsive_threshold,
-        )
-        merged.to_csv(args.write_intervention_csv, index=False)
+        intervention.to_csv(args.write_intervention_csv, index=False)
         print(f"wrote intervention CSV -> {args.write_intervention_csv}", file=sys.stderr)
     return 0
 
 
+@benchmark_context()
 def _cmd_bench_audit(args: argparse.Namespace) -> int:
-    from sklearn.model_selection import train_test_split
-
-    from icg_cast.audit import prior_sensitivity
+    from .audit import prior_sensitivity
 
     if args.variant not in ("sign_constrained", "sign_constrained_augmented"):
         print("audit requires --variant sign_constrained or sign_constrained_augmented", file=sys.stderr)
         return 2
 
-    df, _ = generate(args.cohort, n=args.n, months=args.months, seed=args.seed)
-    feat = _omics_feature_columns(df)
-    bcols = [c for c in DEFAULT_BOTTLENECK_UNITS if c in df.columns]
-    X = df[feat].copy()
-    S = df[bcols].copy()
-    y = df["future_cancer_transition_event"].astype(int).to_numpy()
-    idx = np.arange(len(df))
-    tr, te = train_test_split(idx, test_size=args.test_size, stratify=y, random_state=args.seed)
-
-    mb = _make_variant(args.variant, feat, bcols, seed=args.seed)
-    mb.fit(X.iloc[tr].join(S.iloc[tr]), y[tr])
-
-    dgp_dirs = _dgp_directions(args.cohort)
+    fitted = _fit_benchmark(args)
     table = prior_sensitivity(
-        mb,
-        X.iloc[tr].join(S.iloc[tr]),
-        y[tr],
-        X.iloc[te],
-        y[te],
-        _INTERVENTIONS,
-        dgp_dirs,
+        fitted.model,
+        fitted.x_train,
+        fitted.y_train,
+        fitted.x_test,
+        fitted.y_test,
+        INTERVENTIONS,
+        dgp_directions(args.cohort),
         responsive_threshold=args.responsive_threshold,
     )
     if args.out is not None:
@@ -713,41 +415,13 @@ def _cmd_bench_audit(args: argparse.Namespace) -> int:
     return 0
 
 
-# ----------------------------------------------------------------------
-# bench sweep (multi-seed sweep)
-# ----------------------------------------------------------------------
-
-
-def _cmd_bench_sweep(args: argparse.Namespace) -> int:
-    """Delegate the full sweep to scripts/bottleneck_proof_of_concept.py.
-
-    The script is the source of truth for the sweep configuration; this command
-    is a discoverable entry point so users don't have to know its exact path.
-    """
-    script = _REPO_ROOT / "scripts" / "bottleneck_proof_of_concept.py"
-    if not script.exists():
-        print(f"sweep script not found at {script}", file=sys.stderr)
-        return 2
-    import subprocess
-    outdir = ensure_dir(args.outdir, fallback_prefix="icg-cast-bench-")
-    return subprocess.call([sys.executable, str(script), "--outdir", str(outdir)])
-
-
-def _cmd_bench_plots(args: argparse.Namespace) -> int:
-    script = _REPO_ROOT / "scripts" / "render_manuscript_plots.py"
-    if not script.exists():
-        print(f"plot script not found at {script}", file=sys.stderr)
-        return 2
-    import subprocess
-    outdir = ensure_dir(args.outdir, fallback_prefix="icg-cast-figures-")
-    return subprocess.call([
-        sys.executable,
-        str(script),
-        "--inputdir",
-        str(args.inputdir),
-        "--outdir",
-        str(outdir),
-    ])
+def _cmd_legacy_study(args: argparse.Namespace) -> int:
+    print(
+        f"This legacy source-checkout command moved to the local study workspace. "
+        f"Run `python scripts/{args.study_script}` from the study workspace.",
+        file=sys.stderr,
+    )
+    return 2
 
 
 # ----------------------------------------------------------------------
@@ -903,7 +577,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--coefficients",
         type=str,
         default=None,
-        help="optional comma-separated coefficient names for a focused audit",
+        help="comma-separated numeric coefficient names (default: all numeric cards)",
     )
     p_coeffs_sensitivity.set_defaults(func=_cmd_coeffs_sensitivity)
 
@@ -947,7 +621,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_info.set_defaults(func=_cmd_bench_info)
 
     p_run = bsub.add_parser("run", help="run one (cohort, variant, seed) experiment")
-    p_run.add_argument("--cohort", required=True, choices=_dgp.list_variants())
+    p_run.add_argument("--cohort", required=True, choices=list_generator_names())
     p_run.add_argument("--variant", required=True,
                        choices=["v0_1", "sign_constrained", "sign_constrained_augmented"])
     p_run.add_argument("--seed", type=int, default=7)
@@ -958,20 +632,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--write-intervention-csv", type=Path, default=None)
     p_run.set_defaults(func=_cmd_bench_run)
 
-    p_sweep = bsub.add_parser("sweep", help="run the full multi-seed multi-cohort sweep")
-    p_sweep.add_argument("--outdir", type=Path, default=_REPO_ROOT / "outputs" / "bottleneck_v0_5")
-    p_sweep.set_defaults(func=_cmd_bench_sweep)
+    p_sweep = bsub.add_parser(
+        "sweep", help="legacy study sweep (see the local study workspace)"
+    )
+    p_sweep.add_argument("--outdir", type=Path, default=None)
+    p_sweep.set_defaults(func=_cmd_legacy_study, study_script="bottleneck_proof_of_concept.py")
 
-    p_plots = bsub.add_parser("plots", help="render manuscript figures from cached artifacts")
-    p_plots.add_argument("--inputdir", type=Path, default=_REPO_ROOT / "outputs" / "bottleneck_v0_5")
-    p_plots.add_argument("--outdir", type=Path, default=_REPO_ROOT / "outputs" / "figures")
-    p_plots.set_defaults(func=_cmd_bench_plots)
+    p_plots = bsub.add_parser(
+        "plots", help="legacy figure builder (see the local study workspace)"
+    )
+    p_plots.add_argument("--inputdir", type=Path, default=None)
+    p_plots.add_argument("--outdir", type=Path, default=None)
+    p_plots.set_defaults(func=_cmd_legacy_study, study_script="render_manuscript_plots.py")
 
     p_audit = bsub.add_parser(
         "audit",
         help="per-bottleneck prior-sensitivity audit (relax one sign at a time on stage 2)",
     )
-    p_audit.add_argument("--cohort", required=True, choices=_dgp.list_variants())
+    p_audit.add_argument("--cohort", required=True, choices=list_generator_names())
     p_audit.add_argument(
         "--variant", required=True,
         choices=["sign_constrained", "sign_constrained_augmented"],

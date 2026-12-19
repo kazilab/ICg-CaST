@@ -1,8 +1,7 @@
-"""Optional local-file data-source adapters for ICg-CaST.
+"""Local table readers and provenance for optional calibration and Python use.
 
-The adapters in this package are intentionally offline by default. They accept
-user-supplied local files, return lightweight bundles, and record provenance.
-They do not download public datasets and do not handle controlled-access data.
+The calibration workflow uses AOP-DB, AOP-Wiki, COSMIC, LINCS and ToxCast.
+CTD, GDC and SigProfiler readers are standalone Python utilities.
 """
 
 from .aopdb import load_aopdb_export

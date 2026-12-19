@@ -1,40 +1,30 @@
 """Cohort generators for ICg-Bench DGP variants.
 
-For v0.1 we provide two generators:
-
-- ``generate_linear_lowhet``: a thin wrapper around the package simulator
-  reproducing the discrete-archetype, low-host-heterogeneity baseline.
-- ``generate_nonlinear_mixhost``: continuous KCC mixtures sampled from a
-  Dirichlet over the archetype space, non-linear KCC-to-state coupling, and
-  widened host susceptibility distributions.
-
-Both generators emit cohort rows with the same schema as the core simulator so
-downstream evaluation code (MB-CNet, ICg-Bench tasks) is variant-agnostic.
+Use ``list_generator_names()`` to see the registered variants. These include
+the linear baseline, mixed hosts, partial observability, nonlinear observations
+and two variants with intentionally reversed signs.
 """
 
 from __future__ import annotations
 
-import functools
 import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from numbers import Real
 
 import numpy as np
 import pandas as pd
 from scipy.optimize import brentq
 from scipy.special import expit
 
-from ..coefficients import (
-    clear_registry_derived_caches,
-    register_registry_derived_cache,
-    use_registry,
-)
 from ..coefficients import registry as _registry
+from ..coefficients import registry_derived_cache, use_registry
 from ..config import SimConfig
-from ..constants import ARCHETYPE_KCC, ARCHETYPE_SIGNATURE, EPI_MODULES, KCC_NAMES, TRANSCRIPT_MODULES
+from ..constants import EPI_MODULES, KCC_NAMES, TRANSCRIPT_MODULES
 from ..omics import generate_omics
 from ..signatures import make_signature_profiles
 from ..simulator import (
+    _active_archetype_table,
     _bounded_retention,
     _event_probability_from_cumulative_risk,
     _per_month_hazard,
@@ -45,7 +35,7 @@ from ..simulator import (
     simulate_state_trajectory,
     summarize_trajectory,
 )
-
+from .identity import benchmark_context
 
 # ----------------------------------------------------------------------
 # nonlinear_mixhost coefficient bundle (mirrors simulator._DynamicsCoefficients
@@ -286,20 +276,16 @@ _SUSCEPT_OVERLAY_MAP: tuple[tuple[str, str], ...] = (
 )
 
 
-@functools.cache
+@registry_derived_cache
 def _nonlin_dyn() -> _NonlinDynamicsCoefficients:
     g = _registry().get
     return _NonlinDynamicsCoefficients(**{attr: g(key) for attr, key in _NONLIN_DYN_FIELD_MAP})
 
 
-@functools.cache
+@registry_derived_cache
 def _nonlin_cohort() -> _NonlinCohortCoefficients:
     g = _registry().get
     return _NonlinCohortCoefficients(**{attr: g(key) for attr, key in _NONLIN_COHORT_FIELD_MAP})
-
-
-register_registry_derived_cache(_nonlin_dyn.cache_clear)
-register_registry_derived_cache(_nonlin_cohort.cache_clear)
 
 
 def _high_heterogeneity_susceptibility_overlay():
@@ -322,10 +308,11 @@ def _validate_generator_args(n: int, months: int, seed: int) -> None:
         raise ValueError("n must be a positive integer")
     if not isinstance(months, int) or isinstance(months, bool) or months <= 0:
         raise ValueError("months must be a positive integer")
-    if not isinstance(seed, int) or isinstance(seed, bool):
-        raise ValueError("seed must be an integer")
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise ValueError("seed must be a non-negative integer")
 
 
+@benchmark_context()
 def generate_linear_lowhet(
     n: int = 1200,
     months: int = 72,
@@ -545,6 +532,7 @@ def _simulate_state_trajectory_nonlinear(
     return pd.DataFrame(rows)
 
 
+@benchmark_context()
 def generate_nonlinear_mixhost(
     n: int = 1200,
     months: int = 72,
@@ -563,11 +551,7 @@ def generate_nonlinear_mixhost(
     _validate_generator_args(n, months, seed)
     overlay = _high_heterogeneity_susceptibility_overlay()
     with use_registry(overlay):
-        clear_registry_derived_caches()
-        try:
-            return _generate_nonlinear_mixhost_impl(n=n, months=months, seed=seed)
-        finally:
-            clear_registry_derived_caches()
+        return _generate_nonlinear_mixhost_impl(n=n, months=months, seed=seed)
 
 
 def _generate_nonlinear_mixhost_impl(
@@ -578,13 +562,14 @@ def _generate_nonlinear_mixhost_impl(
     C = _nonlin_cohort()
     r = _registry()
     high_risk_quantile = r.get("cohort.high_risk_quantile")
+    archetype_table = _active_archetype_table()
 
     rows: list[dict[str, float | int]] = []
     trajectories: dict[str, pd.DataFrame] = {}
 
     for i in range(n):
         archetype, kcc = _sample_continuous_kcc(
-            ARCHETYPE_KCC, rng, alpha=C.continuous_kcc_dirichlet_alpha
+            archetype_table, rng, alpha=C.continuous_kcc_dirichlet_alpha
         )
         dose = float(
             np.clip(
@@ -633,6 +618,7 @@ def _generate_nonlinear_mixhost_impl(
     return df, trajectories
 
 
+@benchmark_context()
 def generate_partial_observability(
     n: int = 1200,
     months: int = 72,
@@ -655,9 +641,9 @@ def generate_partial_observability(
     with the cohort's RNG draws.
     """
     _validate_generator_args(n, months, seed)
-    if mask_seed is not None and (not isinstance(mask_seed, int) or isinstance(mask_seed, bool)):
-        raise ValueError("mask_seed must be an integer or None")
-    if not np.isfinite(float(masking_rate)) or not (0.0 <= masking_rate <= 1.0):
+    if mask_seed is not None and (not isinstance(mask_seed, int) or isinstance(mask_seed, bool) or mask_seed < 0):
+        raise ValueError("mask_seed must be a non-negative integer or None")
+    if isinstance(masking_rate, bool) or not isinstance(masking_rate, Real) or not 0.0 <= masking_rate <= 1.0:
         raise ValueError("masking_rate must be finite and in [0, 1]")
     df, traj = generate_nonlinear_mixhost(n=n, months=months, seed=seed)
     if mask_seed is None:
@@ -667,7 +653,8 @@ def generate_partial_observability(
         rng = np.random.default_rng(mask_seed)
     omics_cols = [c for c in df.columns if c.startswith(("tx_", "epi_"))]
     mask = rng.uniform(size=(len(df), len(omics_cols))) < masking_rate
-    arr = df[omics_cols].to_numpy(dtype=float)
+    # copy=True: under pandas copy-on-write, to_numpy() can return a read-only view.
+    arr = df[omics_cols].to_numpy(dtype=float, copy=True)
     arr[mask] = np.nan
     df[omics_cols] = arr
     return df, traj
@@ -753,7 +740,7 @@ def _nonlinear_obs_generate_omics(
 
     # Mutational signature mixture identical to the starter kit (we are not
     # perturbing the signature observation operator in this variant).
-    primary_sig = ARCHETYPE_SIGNATURE[archetype]
+    primary_sig = _registry().get_str(f"archetypes.{archetype}.signature")
     sig_mix = 0.45 * signature_profiles["aging"].copy()
     primary_weight = float(np.clip(0.1 + 0.40 * k2 + 0.12 * DNA + 0.06 * ROS, 0.05, 0.85))
     sig_mix = (1.0 - primary_weight) * sig_mix + primary_weight * signature_profiles[primary_sig]
@@ -773,6 +760,7 @@ def _nonlinear_obs_generate_omics(
     return out
 
 
+@benchmark_context()
 def generate_nonlinear_obs(
     n: int = 1200,
     months: int = 72,
@@ -788,13 +776,14 @@ def generate_nonlinear_obs(
     cfg = SimConfig(n=n, months=months, seed=seed)
     rng = np.random.default_rng(seed)
     sig_labels, sig_profiles = make_signature_profiles()
+    archetype_table = _active_archetype_table()
 
     rows: list[dict[str, float | int]] = []
     trajectories: dict[str, pd.DataFrame] = {}
 
     for i in range(n):
-        archetype = sample_archetype(rng)
-        kcc = noisy_kcc_vector(archetype, rng)
+        archetype = sample_archetype(rng, archetype_table=archetype_table)
+        kcc = noisy_kcc_vector(archetype, rng, archetype_table=archetype_table)
         dose = float(np.clip(rng.lognormal(mean=-0.10, sigma=0.75), 0.02, 6.0))
         susceptibility = {
             "repair_capacity":         float(np.clip(rng.normal(0.82, 0.18), 0.35, 1.25)),
@@ -867,7 +856,10 @@ def _signed_risk_from_components(
     starter-kit DGP and ``-1`` flips that term's contribution to risk.
     """
     r = _registry()
-    clip = lambda a: np.clip(np.asarray(a, dtype=float), 0.0, None)
+
+    def clip(a):
+        return np.clip(np.asarray(a, dtype=float), 0.0, None)
+
     return expit(
         intercept
         + r.get("dynamics.latent_risk.dna_coupling") * np.log1p(clip(dna))
@@ -1017,6 +1009,7 @@ def _generate_misspecified_signs_impl(
     return df, trimmed
 
 
+@benchmark_context()
 def generate_misspecified_signs(
     n: int = 1200,
     months: int = 72,
@@ -1032,6 +1025,10 @@ def generate_misspecified_signs(
     The intercept is solved at call-time so the mean event probability matches
     the linear baseline; structural-equation magnitudes come from the registry
     so a change to ``dynamics.latent_risk.*`` propagates without drift.
+
+    In benchmark 0.1.0 the representative trajectories and
+    ``state_auc_latent_risk`` still describe the original baseline simulation.
+    Only the cohort's final risk, cumulative hazard and outcomes are relabeled.
     """
     _validate_generator_args(n, months, seed)
     # Under the registry's new convention (immune_coupling=-0.90), immune_sign=+1
@@ -1043,6 +1040,7 @@ def generate_misspecified_signs(
     )
 
 
+@benchmark_context()
 def generate_misspecified_signs_v2(
     n: int = 1200,
     months: int = 72,
@@ -1055,6 +1053,8 @@ def generate_misspecified_signs_v2(
     Expected DGP directions for ``do_epigenetic_memory_reset`` and
     ``do_immune_surveillance_restore`` are both reversed relative to the prior.
     Intercept solved at call-time for prevalence parity with ``linear_lowhet``.
+    As in ``generate_misspecified_signs``, the representative trajectories
+    and ``state_auc_latent_risk`` retain their baseline values.
     """
     _validate_generator_args(n, months, seed)
     # Both signs flipped relative to the new registry convention
@@ -1081,7 +1081,7 @@ def list_generator_names() -> list[str]:
 
 
 def generate(variant_name: str, n: int = 1200, months: int = 72, seed: int = 7) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
-    _validate_generator_args(n, months, seed)
+    """Dispatch to a named generator, which validates its own arguments."""
     if variant_name not in _GENERATORS:
         raise KeyError(f"unknown generator variant: {variant_name!r}")
     return _GENERATORS[variant_name](n=n, months=months, seed=seed)

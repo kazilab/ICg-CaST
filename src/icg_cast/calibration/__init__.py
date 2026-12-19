@@ -1,15 +1,4 @@
-"""Public-data calibration prototype for ICg-CaST.
-
-The calibration layer consumes the local-file adapters in
-``icg_cast.data_sources`` and produces opt-in overrides for the synthetic
-simulator and theory graph. It is intentionally non-invasive: the default
-``simulate_cohort`` / ``build_theory_graph`` behaviour is unchanged unless a
-caller passes a ``CalibrationBundle``.
-
-Real data workflows are documented but not required for tests. Tests in this
-package use tiny synthetic fixtures only; no real COSMIC, LINCS, ToxCast, or
-AOP-Wiki files are downloaded or committed.
-"""
+"""Opt-in calibration of the simulator, theory graph and coefficients from local files."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Audit utilities (prior sensitivity, constraint binding, etc.)."""
+"""Coefficient sensitivity, expert review checks and benchmark sign audits."""
 
 from __future__ import annotations
 

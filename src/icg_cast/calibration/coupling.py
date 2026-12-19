@@ -15,12 +15,10 @@ from datetime import date
 from typing import Any
 
 import numpy as np
-import pandas as pd
 
-from icg_cast.coefficients import CoefficientCard, CoefficientRegistry
-from icg_cast.constants import KCC_NAMES
-
+from ..coefficients import CoefficientCard, CoefficientRegistry
 from .bundle import CalibrationBundle
+from .kcc_priors import _resolve_kcc_index
 
 # ---------------------------------------------------------------------------
 # Policy constants for the calibration overlay. These are heuristics about how
@@ -33,9 +31,16 @@ from .bundle import CalibrationBundle
 # String -> numeric confidence used by ``_confidence`` for evidence rows whose
 # weight field is a categorical label.
 _CONFIDENCE_FROM_LABEL: dict[str, float] = {
-    "high": 0.90, "strong": 0.90, "e1": 0.90, "e2": 0.90,
-    "moderate": 0.65, "medium": 0.65, "e3": 0.65,
-    "low": 0.35, "weak": 0.35, "e4": 0.35,
+    "high": 0.90,
+    "strong": 0.90,
+    "e1": 0.90,
+    "e2": 0.90,
+    "moderate": 0.65,
+    "medium": 0.65,
+    "e3": 0.65,
+    "low": 0.35,
+    "weak": 0.35,
+    "e4": 0.35,
 }
 _DEFAULT_CONFIDENCE: float = 0.60
 
@@ -52,13 +57,6 @@ _AOPWIKI_SCALE_SLOPE: float = 0.50
 # ToxCast: per-KCC mean activation in [0, 1] is converted to a coefficient
 # scaling via ``1 + slope * activation``.
 _TOXCAST_KCC_SCALE_SLOPE: float = 0.25
-
-_KCC_RE = re.compile(r"\bkcc\s*([1-9]|10)\b", re.IGNORECASE)
-
-
-def _soft_bounded_lincs_score(score: float) -> float:
-    """Bound signed LINCS scores while preserving high-score separation."""
-    return score / (1.0 + abs(score))
 
 _KCC_COUPLING_CARDS: dict[int, tuple[str, ...]] = {
     1: (
@@ -177,31 +175,26 @@ _STATE_ALIASES: dict[str, str] = {
 }
 
 
-def _safe_name(value: object) -> str:
-    text = re.sub(r"[^A-Za-z0-9_]+", "_", str(value).strip()).strip("_").lower()
-    return text or "unnamed"
+def _soft_bounded_lincs_score(score: float) -> float:
+    """Bound signed LINCS scores while preserving high-score separation."""
+    return score / (1.0 + abs(score))
 
 
-def _kcc_index(value: object) -> int | None:
-    text = str(value)
-    match = _KCC_RE.search(text)
-    if match:
-        return int(match.group(1))
-    lowered = text.strip().lower()
-    for idx, name in enumerate(KCC_NAMES, start=1):
-        if lowered == name.lower():
-            return idx
-    return None
+def _name_token(value: object) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", str(value).strip()).strip("_").lower()
 
 
-def _state_token(value: object) -> str | None:
-    text = re.sub(r"[^A-Za-z0-9_]+", "_", str(value).strip()).strip("_").lower()
-    if not text:
-        return None
-    if text in _STATE_ALIASES:
-        return _STATE_ALIASES[text]
-    compact = text.replace("_", "")
-    return _STATE_ALIASES.get(compact)
+def _edge_coefficients(source: object, target: object) -> tuple[str, ...]:
+    """Resolve the KCC and state from opposite endpoints in either direction."""
+    for kcc_node, state_node in ((source, target), (target, source)):
+        index = _resolve_kcc_index(kcc_node)
+        if index is None:
+            continue
+        token = _name_token(state_node)
+        state = _STATE_ALIASES.get(token) or _STATE_ALIASES.get(token.replace("_", ""))
+        if state is not None:
+            return _AOP_STATE_COUPLINGS.get((index + 1, state), ())
+    return ()
 
 
 def _confidence(row: dict[str, Any]) -> float:
@@ -213,16 +206,46 @@ def _confidence(row: dict[str, Any]) -> float:
         "evidence_score",
         "ker_confidence",
     ):
-        if key not in row or pd.isna(row[key]):
+        value = row.get(key)
+        if value is None:
             continue
-        value = row[key]
         try:
-            return float(np.clip(float(value), 0.0, 1.0))
-        except (TypeError, ValueError):
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
             text = str(value).strip().lower()
             if text in _CONFIDENCE_FROM_LABEL:
                 return _CONFIDENCE_FROM_LABEL[text]
+        else:
+            if math.isfinite(number):
+                return float(np.clip(number, 0.0, 1.0))
     return _DEFAULT_CONFIDENCE
+
+
+def _update_record(
+    registry: CoefficientRegistry,
+    card: CoefficientCard,
+    *,
+    scale: float | None = None,
+    reason: str | None = None,
+) -> dict[str, object]:
+    old = registry.card(card.name).default_value if card.name in registry else None
+    new = card.default_value
+    return {
+        "coefficient": card.name,
+        "old_value": list(old) if isinstance(old, tuple) else old,
+        "new_value": list(new) if isinstance(new, tuple) else new,
+        "scale": scale,
+        "evidence_level": card.evidence_level,
+        "source": card.source,
+        "reason": reason or card.notes,
+    }
+
+
+def _apply_cards(
+    registry: CoefficientRegistry, cards: list[CoefficientCard]
+) -> tuple[CoefficientRegistry, list[dict[str, object]]]:
+    """Apply one batch, recording old values from the original registry."""
+    return registry.replace_cards(cards), [_update_record(registry, card) for card in cards]
 
 
 def _with_numeric_update(
@@ -234,16 +257,15 @@ def _with_numeric_update(
     source: str,
     note: str,
     review_date: str,
-) -> tuple[CoefficientRegistry, dict[str, object]] | tuple[CoefficientRegistry, None]:
+) -> tuple[CoefficientRegistry, dict[str, object] | None]:
     if name not in registry:
         return registry, None
     card = registry.card(name)
-    if card.is_string:
+    if card.is_string or card.is_vector:
         return registry, None
-    old = card.default_value
-    if isinstance(old, tuple):
-        return registry, None
-    new_value = float(old) * float(scale)
+    new_value = float(card.default_value) * scale
+    if not math.isfinite(new_value):
+        raise ValueError(f"calibrated coefficient {name!r} must be finite")
     updated = replace(
         card,
         default_value=new_value,
@@ -252,24 +274,12 @@ def _with_numeric_update(
         notes=f"{card.notes} | {note}".strip(" |"),
         last_reviewed=review_date,
     )
-    return registry.replace_cards([updated]), {
-        "coefficient": name,
-        "old_value": float(old),
-        "new_value": new_value,
-        "scale": float(scale),
-        "evidence_level": evidence_level,
-        "source": source,
-        "reason": note,
-    }
+    return registry.replace_cards([updated]), _update_record(registry, updated, scale=scale, reason=note)
 
 
 def _module_coefficients(registry: CoefficientRegistry, module: str) -> list[str]:
     prefix = f"omics.transcript.{module}."
-    return [
-        name
-        for name in registry.names()
-        if name.startswith(prefix) and name.endswith("_coeff")
-    ]
+    return [name for name in registry.names() if name.startswith(prefix) and name.endswith("_coeff")]
 
 
 def _apply_lincs_module_priors(
@@ -277,52 +287,33 @@ def _apply_lincs_module_priors(
     bundle: CalibrationBundle,
     review_date: str,
 ) -> tuple[CoefficientRegistry, list[dict[str, object]]]:
-    if not bundle.transcript_module_priors:
-        return registry, []
-    rows = pd.DataFrame(bundle.transcript_module_priors)
-    required = {"perturbagen", "module", "mean_score", "n_genes"}
-    if not required.issubset(rows.columns):
+    priors = bundle.module_prior_table(require_counts=True)
+    if priors is None:
         return registry, []
 
-    updates: list[dict[str, object]] = []
     cards_to_add: list[CoefficientCard] = []
-    for row in rows.to_dict(orient="records"):
-        perturbagen = _safe_name(row["perturbagen"])
-        module = str(row["module"])
-        mean_score = float(row["mean_score"])
-        n_genes = int(row["n_genes"])
-        card_name = f"calibration.lincs.{perturbagen}.{module}.mean_score"
+    for row in priors.itertuples(index=False):
+        perturbagen = _name_token(row.perturbagen) or "unnamed"
         cards_to_add.append(
             CoefficientCard(
-                name=card_name,
-                default_value=mean_score,
+                name=f"calibration.lincs.{perturbagen}.{row.module}.mean_score",
+                default_value=row.mean_score,
                 units="LINCS module score",
                 evidence_level="E3",
                 source="LINCS L1000 local calibration",
-                notes=f"per-perturbagen module prior from {n_genes} mapped genes",
+                notes=f"module prior for {row.perturbagen} / {row.module} from {row.n_genes} mapped genes",
                 last_reviewed=review_date,
                 prior_distribution="normal",
-                prior_params={"sd": max(0.05, 1.0 / math.sqrt(max(1, n_genes)))},
+                prior_params={"sd": max(0.05, 1.0 / math.sqrt(row.n_genes))},
             )
         )
-        updates.append(
-            {
-                "coefficient": card_name,
-                "old_value": None,
-                "new_value": mean_score,
-                "scale": None,
-                "evidence_level": "E3",
-                "source": "LINCS L1000 local calibration",
-                "reason": f"per-perturbagen module prior for {row['perturbagen']} / {module}",
-            }
-        )
+    registry, updates = _apply_cards(registry, cards_to_add)
 
-    registry = registry.replace_cards(cards_to_add)
-
-    for module, sub in rows.groupby("module"):
-        module_score = float(pd.to_numeric(sub["mean_score"], errors="coerce").mean())
-        if not np.isfinite(module_score):
-            continue
+    for module, scores in priors.groupby("module")["mean_score"]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            module_score = float(scores.mean())
+        if not math.isfinite(module_score):
+            raise ValueError(f"LINCS mean_score for module {module!r} must be finite")
         scale = 1.0 + _LINCS_MODULE_SCALE_MAGNITUDE * _soft_bounded_lincs_score(module_score)
         for name in _module_coefficients(registry, str(module)):
             registry, update = _with_numeric_update(
@@ -344,19 +335,19 @@ def _apply_aopwiki_ker_scaling(
     bundle: CalibrationBundle,
     review_date: str,
 ) -> tuple[CoefficientRegistry, list[dict[str, object]]]:
+    bundle.validate_graph_fields()
     if not bundle.graph_edges:
         return registry, []
     updates: list[dict[str, object]] = []
     for row in bundle.graph_edges:
         source = row.get("source", row.get("from", ""))
         target = row.get("target", row.get("to", ""))
-        kcc = _kcc_index(source) or _kcc_index(target)
-        state = _state_token(target) or _state_token(source)
-        if kcc is None or state is None:
+        names = _edge_coefficients(source, target)
+        if not names:
             continue
         strength = _confidence(row)
         scale = _AOPWIKI_SCALE_INTERCEPT + _AOPWIKI_SCALE_SLOPE * strength
-        for name in _AOP_STATE_COUPLINGS.get((kcc, state), ()):
+        for name in names:
             registry, update = _with_numeric_update(
                 registry,
                 name,
@@ -376,21 +367,16 @@ def _apply_toxcast_calibration(
     bundle: CalibrationBundle,
     review_date: str,
 ) -> tuple[CoefficientRegistry, list[dict[str, object]]]:
-    if not bundle.archetype_kcc:
+    vectors = bundle.archetype_kcc_arrays()
+    if not vectors:
         return registry, []
-    updates: list[dict[str, object]] = []
     cards_to_add: list[CoefficientCard] = []
 
-    matrix = []
-    for chemical, values in bundle.archetype_kcc.items():
-        safe = _safe_name(chemical)
-        vec = tuple(float(np.clip(v, 0.0, 1.0)) for v in values)
-        matrix.append(vec)
-        card_name = f"archetypes.{safe}.kcc"
-        old = registry.card(card_name).default_value if card_name in registry else None
+    for chemical, vec in vectors.items():
+        safe = _name_token(chemical) or "unnamed"
         cards_to_add.append(
             CoefficientCard(
-                name=card_name,
+                name=f"archetypes.{safe}.kcc",
                 default_value=vec,
                 units="10-vector of KCC activations in [0, 1]",
                 evidence_level="E2",
@@ -398,36 +384,26 @@ def _apply_toxcast_calibration(
                 notes=f"per-chemical KCC vector calibrated from local ToxCast rows for {chemical}",
                 last_reviewed=review_date,
                 prior_distribution="logit_normal",
-                prior_params={},
             )
         )
+        signature = f"archetypes.{safe}.signature"
+        if signature in registry:
+            continue
         cards_to_add.append(
             CoefficientCard(
-                name=f"archetypes.{safe}.signature",
+                name=signature,
                 default_value="aging",
                 units="signature label",
-                evidence_level="E2",
-                source="ToxCast local hit-call calibration",
-                notes=f"default signature for ToxCast-calibrated chemical {chemical}",
+                evidence_level="E5",
+                source="Synthetic simulator default",
+                notes=f"fallback signature for {chemical} because ToxCast supplies only KCC values",
                 last_reviewed=review_date,
                 prior_distribution="fixed",
             )
         )
-        updates.append(
-            {
-                "coefficient": card_name,
-                "old_value": list(old) if isinstance(old, tuple) else old,
-                "new_value": list(vec),
-                "scale": None,
-                "evidence_level": "E2",
-                "source": "ToxCast local hit-call calibration",
-                "reason": "per-chemical KCC values",
-            }
-        )
+    registry, updates = _apply_cards(registry, cards_to_add)
 
-    registry = registry.replace_cards(cards_to_add)
-
-    mean_kcc = np.asarray(matrix, dtype=float).mean(axis=0)
+    mean_kcc = np.asarray(list(vectors.values()), dtype=float).mean(axis=0)
     for idx, activation in enumerate(mean_kcc, start=1):
         if activation <= 0.0:
             continue
@@ -449,12 +425,12 @@ def _apply_toxcast_calibration(
 
 def count_evidence_upgrade(old_registry: CoefficientRegistry, new_registry: CoefficientRegistry) -> int:
     """Count coefficients that moved from E4/E5 into E1/E2/E3."""
-    upgraded = 0
-    for card in new_registry:
-        old_level = old_registry.card(card.name).evidence_level if card.name in old_registry else "E5"
-        if card.evidence_level in {"E1", "E2", "E3"} and old_level not in {"E1", "E2", "E3"}:
-            upgraded += 1
-    return upgraded
+    return sum(
+        card.name in old_registry
+        and old_registry.card(card.name).evidence_level in {"E4", "E5"}
+        and card.evidence_level in {"E1", "E2", "E3"}
+        for card in new_registry
+    )
 
 
 def calibrated_registry_from_bundle(

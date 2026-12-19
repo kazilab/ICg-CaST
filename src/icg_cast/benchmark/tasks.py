@@ -1,8 +1,8 @@
 """ICg-Bench task implementations.
 
-Each task accepts a fitted model plus the cohort data it requires and returns
-a flat dict of metrics. Tasks are deliberately model-agnostic: they only
-require `predict_proba` and (for the latent-recovery task) `predict_bottleneck`.
+Each task accepts a fitted model and returns a flat dictionary of metrics.
+Risk and transfer tasks use `predict_proba`. Latent recovery uses
+`predict_bottleneck`, and the intervention task uses `InterventionModel`.
 """
 
 from __future__ import annotations
@@ -12,12 +12,10 @@ from typing import Protocol
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import (
-    average_precision_score,
-    brier_score_loss,
-    r2_score,
-    roc_auc_score,
-)
+from sklearn.metrics import r2_score, roc_auc_score
+
+from ..conformity import DEFAULT_RESPONSE_THRESHOLD, InterventionModel, score_conformity
+from ..models import predictive_metrics, validate_binary_target
 
 
 class _SupportsProba(Protocol):
@@ -26,9 +24,6 @@ class _SupportsProba(Protocol):
 
 class _SupportsBottleneck(Protocol):
     def predict_bottleneck(self, X: pd.DataFrame) -> pd.DataFrame: ...
-    def predict_proba(self, X: pd.DataFrame) -> np.ndarray: ...
-    def intervene(self, unit: str, scale: float | None = None, shift: float | None = None) -> None: ...
-    def clear_interventions(self) -> None: ...
 
 
 def task_risk_prediction(
@@ -36,15 +31,14 @@ def task_risk_prediction(
     X_test: pd.DataFrame,
     y_test: np.ndarray,
 ) -> dict[str, float]:
-    """Predictive discrimination + calibration on held-out subjects."""
-    proba = model.predict_proba(X_test)[:, 1]
-    proba_clipped = np.clip(proba, 1e-6, 1.0 - 1e-6)
+    """Score held-out probabilities with the same metrics as the benchmark runner."""
+    metrics = predictive_metrics(y_test, model.predict_proba(X_test)[:, 1])
     return {
-        "auroc": float(roc_auc_score(y_test, proba)),
-        "auprc": float(average_precision_score(y_test, proba)),
-        "brier": float(brier_score_loss(y_test, proba_clipped)),
-        "mean_proba": float(np.mean(proba)),
-        "event_rate": float(np.mean(y_test)),
+        "auroc": metrics["roc_auc"],
+        "auprc": metrics["average_precision"],
+        "brier": metrics["brier_score"],
+        "mean_proba": metrics["mean_predicted_risk"],
+        "event_rate": metrics["event_rate"],
     }
 
 
@@ -68,38 +62,34 @@ def task_latent_recovery(
 
 
 def task_intervention_conformity(
-    model: _SupportsBottleneck,
+    model: InterventionModel,
     X_test: pd.DataFrame,
     interventions: Mapping[str, Mapping[str, float]],
     expected_directions: Mapping[str, int],
-    tolerance: float = 1e-3,
+    threshold: float = DEFAULT_RESPONSE_THRESHOLD,
 ) -> dict[str, float]:
     """Mechanism counterfactual conformity for bottleneck-aware models.
 
     `interventions` maps intervention name -> {bottleneck_unit: scale_factor}.
     `expected_directions` maps intervention name -> -1 / 0 / +1.
+
+    Uses the canonical fixed responsive rule in :mod:`icg_cast.conformity`:
+    a scored intervention passes only if its mean predicted-risk change has
+    the expected sign and magnitude ``>= threshold``. A model that does not
+    respond scores 0, not 1. (Earlier versions credited ``|delta| <= 1e-3``
+    as a pass; that tolerant rule is available only as
+    :func:`icg_cast.conformity.tolerant_conformity`, for illustration.)
     """
-    base = model.predict_proba(X_test)[:, 1]
-    passes = 0
-    scored = 0
-    deltas: dict[str, float] = {}
-    for name, spec in interventions.items():
-        model.clear_interventions()
-        for unit, scale in spec.items():
-            model.intervene(unit=unit, scale=float(scale))
-        after = model.predict_proba(X_test)[:, 1]
-        delta = float(np.mean(after - base))
-        deltas[name] = delta
-        expected = int(expected_directions.get(name, 0))
-        if expected == 0:
-            continue
-        scored += 1
-        if np.sign(delta) == np.sign(expected) or abs(delta) <= tolerance:
-            passes += 1
-    model.clear_interventions()
-    score = float(passes / scored) if scored else float("nan")
-    out: dict[str, float] = {"conformity_score": score, "n_scored": float(scored)}
-    out.update({f"delta__{k}": v for k, v in deltas.items()})
+    scores, table = score_conformity(
+        model, X_test, interventions, {"task": expected_directions}, threshold=threshold
+    )
+    out: dict[str, float] = {
+        "conformity_score": scores["task"],
+        "n_scored": float(table["scored_task"].sum()),
+        "response_threshold": float(threshold),
+    }
+    for row in table.itertuples(index=False):
+        out[f"delta__{row.intervention}"] = float(row.mean_risk_change)
     return out
 
 
@@ -115,6 +105,8 @@ def task_cross_host_generalization(
     The model is assumed to be already fitted on a *source* cohort. This task
     only evaluates; it never re-fits.
     """
+    validate_binary_target(y_source_test, "source cohort labels")
+    validate_binary_target(y_target_test, "target cohort labels")
     src_proba = model.predict_proba(X_source_test)[:, 1]
     tgt_proba = model.predict_proba(X_target_test)[:, 1]
     src_auc = float(roc_auc_score(y_source_test, src_proba))

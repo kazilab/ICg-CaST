@@ -77,10 +77,26 @@ def feature_sets(df: pd.DataFrame, target: str = "future_cancer_transition_event
     return sets
 
 
+def _binary_labels(y: np.ndarray, context: str, *, require_both: bool = True) -> np.ndarray:
+    """Check labels before integer conversion can truncate a fractional target."""
+    values = np.asarray(y)
+    if values.ndim != 1 or not values.size:
+        raise ValueError(f"{context} must be a non-empty one-dimensional array")
+    invalid = f"{context} must contain finite binary labels encoded as 0/1"
+    try:
+        values = _real_vector(values, context)
+    except ValueError as exc:
+        raise ValueError(invalid) from exc
+    if not np.isin(values, (0.0, 1.0)).all():
+        raise ValueError(invalid)
+    if require_both and values.min() == values.max():
+        raise ValueError(f"{context} has one class ({int(values[0])}); increase n/months or change seed")
+    return values.astype(int)
+
+
 def validate_binary_target(y: np.ndarray, context: str = "target") -> None:
-    classes = np.unique(y)
-    if classes.size < 2:
-        raise ValueError(f"{context} has one class ({classes[0]!r}); increase n/months or change seed")
+    """Require a binary target containing both 0 and 1."""
+    _binary_labels(y, context)
 
 
 def _baseline_models(seed: int) -> dict[str, object]:
@@ -120,15 +136,18 @@ def train_baselines(
     target: str = "future_cancer_transition_event",
     test_size: float = 0.30,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, object]]:
-    """Train baseline models and return tables plus a serializable model bundle."""
+    """Train baseline models and save split positions relative to the input row order."""
     from . import __version__
     from .counterfactuals import counterfactual_tests
 
-    y = df[target].astype(int).to_numpy()
-    validate_binary_target(y)
+    y = _binary_labels(df[target].to_numpy(), "target")
     fsets = feature_sets(df, target=target)
     idx = np.arange(len(df))
     train_idx, test_idx = train_test_split(idx, test_size=test_size, stratify=y, random_state=seed)
+    train_df, test_df = df.iloc[train_idx], df.iloc[test_idx]
+    y_train, y_test = y[train_idx], y[test_idx]
+    validate_binary_target(y_train, context="train target")
+    validate_binary_target(y_test, context="test target")
 
     metrics = []
     best_model = None
@@ -137,12 +156,8 @@ def train_baselines(
     best_name = ""
 
     for set_name, cols in fsets.items():
-        x_train = df.loc[train_idx, cols]
-        x_test = df.loc[test_idx, cols]
-        y_train = y[train_idx]
-        y_test = y[test_idx]
-        validate_binary_target(y_train, context=f"{set_name} train target")
-        validate_binary_target(y_test, context=f"{set_name} test target")
+        x_train = train_df[cols]
+        x_test = test_df[cols]
 
         for model_name, model in _baseline_models(seed).items():
             model.fit(x_train, y_train)
@@ -168,9 +183,7 @@ def train_baselines(
 
     if best_model is None:
         raise RuntimeError("no multiomics_plus_qAOP model was fit")
-    test_df = df.iloc[test_idx].copy()
     x_test = test_df[best_cols]
-    y_test = test_df[target].astype(int).to_numpy()
     perm = permutation_importance(best_model, x_test, y_test, n_repeats=4, random_state=seed, scoring="roc_auc")
     importance = pd.DataFrame(
         {
@@ -206,9 +219,8 @@ def train_and_evaluate(df: pd.DataFrame, seed: int) -> tuple[pd.DataFrame, pd.Da
 
 def predictive_metrics(y: np.ndarray, proba: np.ndarray) -> dict[str, float]:
     """Binary predictive metrics for a fitted classifier."""
-    y = np.asarray(y, dtype=int)
-    proba = np.asarray(proba, dtype=float)
-    validate_binary_target(y, context="evaluation target")
+    y = _binary_labels(y, "evaluation target")
+    proba = _probabilities(proba, y)
     return {
         "roc_auc": float(roc_auc_score(y, proba)),
         "average_precision": float(average_precision_score(y, proba)),
@@ -217,6 +229,31 @@ def predictive_metrics(y: np.ndarray, proba: np.ndarray) -> dict[str, float]:
         "mean_predicted_risk": float(np.mean(proba)),
         "n": float(len(y)),
     }
+
+
+def _real_vector(values: np.ndarray | pd.Series, context: str) -> np.ndarray:
+    """Convert metric inputs without silently discarding imaginary or date components."""
+    array = np.asarray(values)
+    invalid = f"{context} must be a one-dimensional array of real numbers"
+    if array.ndim != 1 or array.dtype.kind in "cMm":
+        raise ValueError(invalid)
+    if array.dtype.kind == "O" and any(
+        isinstance(value, (complex, np.complexfloating, np.datetime64, np.timedelta64)) for value in array
+    ):
+        raise ValueError(invalid)
+    try:
+        return array.astype(float, copy=False)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(invalid) from exc
+
+
+def _probabilities(proba: np.ndarray, y: np.ndarray) -> np.ndarray:
+    values = _real_vector(proba, "proba")
+    if values.shape != y.shape:
+        raise ValueError("proba and target must have matching shapes")
+    if not np.isfinite(values).all() or np.any((values < 0.0) | (values > 1.0)):
+        raise ValueError("proba must lie in [0, 1]")
+    return values
 
 
 def calibration_metrics(y: np.ndarray, proba: np.ndarray, n_bins: int = 10) -> pd.DataFrame:
@@ -228,10 +265,11 @@ def calibration_metrics(y: np.ndarray, proba: np.ndarray, n_bins: int = 10) -> p
     left-closed, right-open intervals ``[low, high)``, except the final bin
     includes ``proba == 1``.
     """
-    y = np.asarray(y, dtype=int)
-    proba = np.asarray(proba, dtype=float)
-    if not np.isfinite(proba).all() or np.any((proba < 0.0) | (proba > 1.0)):
-        raise ValueError("proba must lie in [0, 1]")
+    if isinstance(n_bins, bool) or not isinstance(n_bins, (int, np.integer)) or n_bins < 1:
+        raise ValueError("n_bins must be a positive integer")
+    n_bins = int(n_bins)
+    y = _binary_labels(y, "calibration target", require_both=False)
+    proba = _probabilities(proba, y)
     bins = np.linspace(0.0, 1.0, n_bins + 1)
     bin_id = np.digitize(proba, bins[1:-1], right=False)
     ece = 0.0
@@ -275,68 +313,126 @@ def _weighted_directional_coherence(
     *,
     context: str,
 ) -> float:
-    weights = np.asarray(weights, dtype=float)
     if not np.isfinite(weights).all() or np.any(weights < 0.0):
         raise ValueError(f"{context} weights must be finite and non-negative")
-    denom = float(weights.sum())
+    with np.errstate(over="ignore"):
+        denom = float(weights.sum())
+    if not np.isfinite(denom):
+        raise ValueError(f"{context} weights must have a finite sum")
     return float(weights[correct].sum() / denom) if denom > 0 else float("nan")
+
+
+def _directions(rows: pd.DataFrame, column: str) -> np.ndarray:
+    values = _real_vector(rows[column], column)
+    if not np.isin(values, (-1, 0, 1)).all():
+        raise ValueError(f"{column} must contain only -1, 0 or 1")
+    return values
+
+
+def _counterfactual_signs(counterfactual: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return expected directions, a scoring mask and matches for scored rows only."""
+    expected = _directions(counterfactual, "expected_direction")
+    scored = expected != 0
+    if not scored.any():
+        return expected, scored, np.empty(0, dtype=bool)
+    observed = _directions(counterfactual.loc[scored], "observed_direction")
+    return expected, scored, observed == expected[scored]
+
+
+def counterfactual_direction_table(counterfactual: pd.DataFrame) -> pd.DataFrame:
+    """Annotate sign matches; an intervention with no expected direction is unscored."""
+    expected, scored, correct = _counterfactual_signs(counterfactual)
+    matched = pd.Series(pd.NA, index=counterfactual.index, dtype="boolean")
+    matched.loc[scored] = correct
+    signs = pd.Series(expected, index=counterfactual.index)
+    return counterfactual.assign(
+        expected_sign=signs.map({-1: "decrease", 0: "neutral", 1: "increase"}),
+        coherent=matched,
+    )
 
 
 def biological_coherence_summary(
     counterfactual: pd.DataFrame,
     severity_column: str = "intervention_severity_weight",
 ) -> pd.DataFrame:
-    """Summarize counterfactual directionality into one biological-coherence row."""
-    scored = counterfactual[counterfactual["expected_direction"] != 0].copy()
-    if scored.empty:
-        return pd.DataFrame([{ "tested_intervention_count": 0,
-                               "correct_direction_count": 0,
-                               "biological_coherence_score": float("nan"),
-                               "effect_weighted_coherence": float("nan"),
-                               "severity_weighted_coherence": float("nan"),
-                               "severity_effect_weighted_coherence": float("nan") }])
-    correct = scored["observed_direction"].to_numpy(dtype=int) == scored["expected_direction"].to_numpy(dtype=int)
-    deltas: np.ndarray | None = None
-    if "mean_absolute_risk_change" in scored.columns:
-        deltas = scored["mean_absolute_risk_change"].abs().to_numpy(dtype=float)
-        effect_weighted = _weighted_directional_coherence(
-            correct,
-            deltas,
-            context="mean_absolute_risk_change",
-        )
-    else:
-        effect_weighted = float("nan")
-    if severity_column in scored.columns:
-        severity_weights = scored[severity_column].to_numpy(dtype=float)
-        severity_weighted = _weighted_directional_coherence(
-            correct,
-            severity_weights,
-            context=severity_column,
-        )
-        severity_effect_weighted = (
-            _weighted_directional_coherence(
-                correct,
-                severity_weights * deltas,
-                context=f"{severity_column} * mean_absolute_risk_change",
-            )
-            if deltas is not None
-            else float("nan")
-        )
-    else:
-        severity_weighted = float("nan")
-        severity_effect_weighted = float("nan")
-    return pd.DataFrame(
-        [
-            {
-                "tested_intervention_count": int(len(scored)),
-                "correct_direction_count": int(correct.sum()),
-                "biological_coherence_score": float(correct.mean()) if len(scored) else float("nan"),
-                "effect_weighted_coherence": effect_weighted,
-                "severity_weighted_coherence": severity_weighted,
-                "severity_effect_weighted_coherence": severity_effect_weighted,
-            }
-        ]
+    """Score sign matches, weighting effects by the magnitude of the signed mean change."""
+    _, mask, correct = _counterfactual_signs(counterfactual)
+    result = {
+        "tested_intervention_count": len(correct),
+        "correct_direction_count": int(correct.sum()),
+        "biological_coherence_score": float(correct.mean()) if correct.size else np.nan,
+        "effect_weighted_coherence": np.nan,
+        "severity_weighted_coherence": np.nan,
+        "severity_effect_weighted_coherence": np.nan,
+    }
+    if not correct.size:
+        return pd.DataFrame([result])
+
+    scored = counterfactual.loc[mask]
+    # Older exports use the word "absolute" for a signed difference in probability.
+    delta_column = (
+        "mean_signed_risk_change" if "mean_signed_risk_change" in scored else "mean_absolute_risk_change"
     )
+    deltas = None
+    if delta_column in scored:
+        deltas = np.abs(_real_vector(scored[delta_column], delta_column))
+        result["effect_weighted_coherence"] = _weighted_directional_coherence(
+            correct, deltas, context=delta_column
+        )
+    if severity_column in scored:
+        severity = _real_vector(scored[severity_column], severity_column)
+        result["severity_weighted_coherence"] = _weighted_directional_coherence(
+            correct, severity, context=severity_column
+        )
+        if deltas is not None:
+            with np.errstate(over="ignore"):
+                weights = severity * deltas
+            result["severity_effect_weighted_coherence"] = _weighted_directional_coherence(
+                correct, weights, context=f"{severity_column} * {delta_column}"
+            )
+    return pd.DataFrame([result])
+
+
+def _split_positions(values: object, name: str, size: int) -> list[int]:
+    # Keep mixed inputs as objects so [True, 2] cannot silently become [1, 2].
+    positions = np.asarray(values, dtype=object)
+    if positions.ndim != 1 or not positions.size or any(
+        isinstance(i, (bool, np.timedelta64)) or not isinstance(i, (int, np.integer)) or not 0 <= i < size
+        for i in positions
+    ):
+        raise ValueError(f"{name} must contain a non-empty list of integer positions within the cohort.")
+    if len(set(positions)) != len(positions):
+        raise ValueError(f"{name} contains duplicate positions.")
+    return positions.tolist()
+
+
+def _evaluation_rows(df: pd.DataFrame, bundle: dict[str, object], use_heldout: bool) -> pd.DataFrame:
+    if not use_heldout or bundle.get("test_index") is None:
+        return df
+    test = _split_positions(bundle["test_index"], "test_index", len(df))
+    if bundle.get("train_index") is not None:
+        train = _split_positions(bundle["train_index"], "train_index", len(df))
+        if len(train) + len(test) != len(df) or not set(train).isdisjoint(test):
+            raise ValueError("Stored train and test splits must cover the original cohort without overlap.")
+    return df.iloc[test]
+
+
+def evaluate_bundle_predictions(
+    df: pd.DataFrame,
+    bundle: dict[str, object],
+    use_heldout: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute predictive and calibration tables without running interventions.
+
+    Held-out evaluation requires the original cohort in its training-time row order.
+    """
+    feature_columns = list(bundle["feature_columns"])
+    target = str(bundle.get("target", "future_cancer_transition_event"))
+    validate_no_target_leakage(feature_columns, target=target, feature_set="model bundle")
+    eval_df = _evaluation_rows(df, bundle, use_heldout)
+    y = eval_df[target].to_numpy()
+    proba = bundle["model"].predict_proba(eval_df[feature_columns])[:, 1]
+    return pd.DataFrame([predictive_metrics(y, proba)]), calibration_metrics(y, proba)
 
 
 def evaluate_bundle(
@@ -347,19 +443,8 @@ def evaluate_bundle(
     """Evaluate a saved baseline model bundle on a cohort."""
     from .counterfactuals import counterfactual_tests
 
-    feature_columns = list(bundle["feature_columns"])
-    target = str(bundle.get("target", "future_cancer_transition_event"))
-    validate_no_target_leakage(feature_columns, target=target, feature_set="model bundle")
-    if use_heldout and bundle.get("test_index") is not None:
-        eval_df = df.iloc[list(bundle["test_index"])].copy()
-    else:
-        eval_df = df.copy()
-
-    model = bundle["model"]
-    y = eval_df[target].astype(int).to_numpy()
-    proba = model.predict_proba(eval_df[feature_columns])[:, 1]
-    metrics = pd.DataFrame([predictive_metrics(y, proba)])
-    calibration = calibration_metrics(y, proba)
-    counterfactual = counterfactual_tests(model, eval_df, feature_columns)
+    eval_df = _evaluation_rows(df, bundle, use_heldout)
+    metrics, calibration = evaluate_bundle_predictions(eval_df, bundle, use_heldout=False)
+    counterfactual = counterfactual_tests(bundle["model"], eval_df, list(bundle["feature_columns"]))
     coherence = biological_coherence_summary(counterfactual)
     return metrics, calibration, counterfactual, coherence

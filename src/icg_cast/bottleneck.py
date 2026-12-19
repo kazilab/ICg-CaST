@@ -16,27 +16,31 @@ layer pinned to the qAOP latent state vector::
 Counterfactual interventions become *do-operations on bottleneck units*
 instead of ad-hoc feature scaling::
 
-    model.intervene(unit="state_auc_DNA_adducts", scale=0.5)
+    model.intervene(unit="state_final_DNA_adducts", scale=0.5)
     risk_after = model.predict_proba(X)[:, 1]
 
-This makes the model causally coherent by construction rather than
-post-hoc, which is the manuscript's primary methodological claim.
+Interventions are edits to predicted states inside this sklearn model. Sign
+constraints do not guarantee a responsive or correct intervention: a
+constrained coefficient can go to zero (a silent intervention), and
+augmentation can teach a wrong direction when the prior is wrong. The
+benchmark is designed to make those failures visible.
 
-Acceptance criteria (v0.1)
---------------------------
+Evaluation
+----------
 
-- `bottleneck_recovery.csv` reports per-state recovery R^2.
-- Mean recovery R^2 >= 0.60 across the 10 qAOP states on the default cohort.
-- Intervention-conformity score >= 0.85 across the seven `do_*` interventions
-  defined in `counterfactuals.py`.
-- AUROC within 0.03 of the best unconstrained multi-omics baseline.
-- This module does not import torch, jax, or any heavy ML dependency.
+Success criteria are not defined in this module. The analysis protocol
+(frozen as protocol v1.0)
+defines the metrics, thresholds, and comparisons. Conformity scoring uses the
+canonical rule in :mod:`icg_cast.conformity`.
+
+This module does not import torch, jax, or any heavy ML dependency.
 """
 
 from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -304,8 +308,13 @@ def augment_with_interventions(
     samples_per_intervention: int = 1,
     *,
     cumulative_risk_fn: Callable[[pd.DataFrame], np.ndarray] | None = None,
+    edit_fn: Callable[[pd.DataFrame, Mapping[str, float]], pd.DataFrame] | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
     """Generate synthetic augmented (S, y, weight) triples under do-interventions.
+
+    ``edit_fn(S, spec)`` returns the edited states for one intervention spec
+    (for example a domain-bounded edit). By default each unit is multiplied by
+    its scale.
 
     Each augmentation transforms the supplied bottleneck rows by an
     intervention's scale factors, computes the DGP-implied cumulative latent
@@ -358,10 +367,13 @@ def augment_with_interventions(
 
     for spec in interventions.values():
         for _ in range(samples_per_intervention):
-            S_int = S_train.copy()
-            for unit, scale in spec.items():
-                if unit in S_int.columns:
-                    S_int[unit] = S_int[unit] * float(scale)
+            if edit_fn is not None:
+                S_int = edit_fn(S_train, spec)
+            else:
+                S_int = S_train.copy()
+                for unit, scale in spec.items():
+                    if unit in S_int.columns:
+                        S_int[unit] = S_int[unit] * float(scale)
             if cumulative_risk_fn is not None:
                 cumulative = np.clip(np.asarray(cumulative_risk_fn(S_int), dtype=float), 0.0, None)
             else:
@@ -422,6 +434,21 @@ class _Interventions:
         return out
 
 
+@dataclass(frozen=True)
+class _Stage2Training:
+    """Predicted states and labels shared by fits that differ only in their signs."""
+
+    states: pd.DataFrame
+    labels: np.ndarray
+    weights: np.ndarray | None = None
+
+    def fit(self, estimator: BaseEstimator) -> None:
+        if self.weights is None:
+            estimator.fit(self.states, self.labels)
+        else:
+            estimator.fit(self.states, self.labels, sample_weight=self.weights)
+
+
 class _StandardisedSignConstrained(BaseEstimator, ClassifierMixin):
     """`SignConstrainedLogisticRegression` pre-composed with a `StandardScaler`.
 
@@ -474,8 +501,8 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
     feature_columns:
         Names of cohort columns used as inputs to stage 1.
     stage1_estimator:
-        sklearn regressor wrapped in `MultiOutputRegressor`. Defaults to a
-        small `RandomForestRegressor` for reproducibility.
+        Optional sklearn regressor that predicts all bottleneck units. The
+        default pipeline wraps a `RandomForestRegressor` in `MultiOutputRegressor`.
     stage1_imputation_strategy:
         Strategy used by the default `SimpleImputer` for missing omics values.
     stage1_add_missing_indicator:
@@ -505,15 +532,13 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
         ``intervention_name -> {bottleneck_unit: scale}``.
     augment_latent_risk_fn:
         For ``"sign_constrained_augmented"``: a callable mapping a bottleneck
-        DataFrame to a vector of per-subject *final-state* latent risks. The
-        augmenter then approximates cumulative risk as ``months * latent_risk``
-        — a simplification because per-month state under a do-intervention is
-        not available without re-simulating.
+        DataFrame to a vector of final-state monthly probabilities ``p``. The
+        augmenter assumes a constant probability over the prediction horizon
+        and approximates cumulative hazard as ``-augment_months * log(1 - p)``.
     augment_cumulative_risk_fn:
         Preferred over ``augment_latent_risk_fn`` when the caller can compute
-        per-subject cumulative latent risk directly (e.g. by re-running the
-        simulator under each intervention). Bypasses the ``months * risk``
-        approximation and matches the simulator's labelling exactly.
+        each subject's cumulative hazard directly by summing
+        ``-log(1 - p_t)`` over the simulated monthly probabilities.
     augment_hazard_scale, augment_months, augment_samples_per_intervention:
         Cumulative-hazard parameters used by the augmenter. The defaults
         match the starter kit (`event_hazard_scale=0.020`, `months=72`).
@@ -654,9 +679,9 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
         y:
             Binary outcome `future_cancer_transition_event`.
         S:
-            Optional ground-truth bottleneck targets. If `None`, columns
-            named in `bottleneck_units` are looked up in `X` and removed from
-            stage-1 inputs.
+            Optional ground-truth bottleneck targets. If omitted, these are
+            read from `X`. In either case, columns named in `bottleneck_units`
+            are excluded from stage-1 inputs even if listed in `feature_columns`.
         """
         X = pd.DataFrame(X).reset_index(drop=True)
         if X.empty:
@@ -680,8 +705,7 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
                 raise ValueError(
                     f"bottleneck units missing from X and no S provided: {missing}"
                 )
-            S = X[list(self.bottleneck_units)].copy()
-            feature_cols = [c for c in X.columns if c not in self.bottleneck_units]
+            S = X
         else:
             S = pd.DataFrame(S).reset_index(drop=True)
             if len(S) != len(X):
@@ -689,13 +713,12 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
             missing = [u for u in self.bottleneck_units if u not in S.columns]
             if missing:
                 raise ValueError(f"bottleneck units missing from S: {missing}")
-            S = S[list(self.bottleneck_units)].copy()
-            feature_cols = list(X.columns)
 
+        feature_cols = [c for c in X.columns if c not in self.bottleneck_units]
         if self.feature_columns is not None:
             feature_cols = [c for c in feature_cols if c in self.feature_columns]
-            if not feature_cols:
-                raise ValueError("feature_columns did not overlap with X columns")
+        if not feature_cols:
+            raise ValueError("stage 1 requires at least one feature outside the bottleneck units")
 
         self.feature_columns_ = tuple(feature_cols)
         self.bottleneck_units_ = tuple(self.bottleneck_units)
@@ -728,39 +751,48 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
         self.stage2_ = self._stage2()
 
         self.stage1_.fit(X_features.to_numpy(), S_targets.to_numpy())
-        S_hat_arr = self.stage1_.predict(X_features.to_numpy())
-        S_hat = pd.DataFrame(S_hat_arr, columns=list(self.bottleneck_units_))
-
         if self.stage2_kind == "sign_constrained_augmented":
-            if self.augment_interventions is None or (
-                self.augment_latent_risk_fn is None
-                and self.augment_cumulative_risk_fn is None
-            ):
-                raise ValueError(
-                    "stage2_kind='sign_constrained_augmented' requires "
-                    "augment_interventions and one of augment_latent_risk_fn / "
-                    "augment_cumulative_risk_fn"
-                )
-            rng = np.random.default_rng(self.random_state)
-            S_aug, y_aug, w_aug = augment_with_interventions(
-                S_hat,
-                interventions=self.augment_interventions,
-                latent_risk_fn=self.augment_latent_risk_fn,
-                cumulative_risk_fn=self.augment_cumulative_risk_fn,
-                hazard_scale=self.augment_hazard_scale,
-                months=self.augment_months,
-                rng=rng,
-                samples_per_intervention=self.augment_samples_per_intervention,
-            )
-            S_combined = pd.concat([S_hat, S_aug], axis=0, ignore_index=True)
-            y_combined = np.concatenate([y, y_aug])
-            w_combined = np.concatenate([np.ones(len(y), dtype=float), w_aug])
-            self.stage2_.fit(S_combined, y_combined, sample_weight=w_combined)
-        else:
-            self.stage2_.fit(S_hat, y)
+            # Retain the draw for the sign audit even when random_state is None.
+            self._augmentation_seed = np.random.SeedSequence(self.random_state).entropy
+        self._prepare_stage2(X, y).fit(self.stage2_)
 
         self.classes_ = np.array([0, 1])
         return self
+
+    def _prepare_stage2(self, X: pd.DataFrame, y: np.ndarray | pd.Series) -> _Stage2Training:
+        """Build stage-2 rows from unedited predictions of the fitted first stage."""
+        y = np.asarray(y, dtype=int).ravel()
+        S_hat = pd.DataFrame(
+            self.stage1_.predict(X[list(self.feature_columns_)].to_numpy()),
+            columns=list(self.bottleneck_units_),
+        )
+        if self.stage2_kind != "sign_constrained_augmented":
+            return _Stage2Training(S_hat, y)
+
+        cumulative_risk_fn = getattr(self, "augment_cumulative_risk_fn", None)
+        if self.augment_interventions is None or (
+            self.augment_latent_risk_fn is None and cumulative_risk_fn is None
+        ):
+            raise ValueError(
+                "stage2_kind='sign_constrained_augmented' requires "
+                "augment_interventions and one of augment_latent_risk_fn / "
+                "augment_cumulative_risk_fn"
+            )
+        S_aug, y_aug, w_aug = augment_with_interventions(
+            S_hat,
+            interventions=self.augment_interventions,
+            latent_risk_fn=self.augment_latent_risk_fn,
+            cumulative_risk_fn=cumulative_risk_fn,
+            hazard_scale=self.augment_hazard_scale,
+            months=self.augment_months,
+            rng=np.random.default_rng(getattr(self, "_augmentation_seed", self.random_state)),
+            samples_per_intervention=self.augment_samples_per_intervention,
+        )
+        return _Stage2Training(
+            pd.concat([S_hat, S_aug], axis=0, ignore_index=True),
+            np.concatenate([y, y_aug]),
+            np.concatenate([np.ones(len(y), dtype=float), w_aug]),
+        )
 
     def _bottleneck(self, X: pd.DataFrame) -> np.ndarray:
         X = pd.DataFrame(X)
@@ -797,6 +829,12 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
     def clear_interventions(self) -> None:
         self._interventions.clear()
 
+    def _without_interventions(self) -> MechanismBottleneckClassifier:
+        """Share fitted estimators while isolating edits made during an evaluation."""
+        view = copy(self)
+        view._interventions = _Interventions()
+        return view
+
     def score_recovery(self, X: pd.DataFrame, S_true: pd.DataFrame) -> pd.DataFrame:
         """Per-state recovery R^2 of stage 1 on a held-out cohort."""
         S_hat = pd.DataFrame(self.stage1_.predict(X[list(self.feature_columns_)].to_numpy()),
@@ -832,8 +870,10 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
             Mapping intervention_name -> -1 (should decrease risk) or +1
             (should increase risk). Use 0 to mark "no clear expectation".
         responsive_threshold:
-            Minimum absolute mean-risk change required to count as passing for
-            non-zero expected directions.
+            Fixed minimum absolute mean-risk change required to pass, for
+            non-zero expected directions. The rule is the canonical one in
+            :mod:`icg_cast.conformity`; unscored interventions (direction 0)
+            are excluded from the score and flagged ``scored=False``.
 
         Returns
         -------
@@ -843,47 +883,60 @@ class MechanismBottleneckClassifier(BaseEstimator, ClassifierMixin):
             Per-intervention dataframe with risk before/after, mean change,
             expected direction, and pass/fail flag.
         """
-        if responsive_threshold < 0.0:
-            raise ValueError("responsive_threshold must be non-negative")
-        base = self.predict_proba(X)[:, 1]
-        rows: list[dict[str, object]] = []
-        for name, spec in interventions.items():
-            self.clear_interventions()
-            for unit, scale in spec.items():
-                self.intervene(unit=unit, scale=float(scale))
-            after = self.predict_proba(X)[:, 1]
-            delta = float(np.mean(after - base))
-            expected = int(expected_directions.get(name, 0))
-            if expected == 0:
-                passed = True
-            else:
-                passed = (
-                    np.sign(delta) == np.sign(expected)
-                    and abs(delta) >= responsive_threshold
-                )
-            rows.append({
-                "intervention": name,
-                "mean_risk_before": float(np.mean(base)),
-                "mean_risk_after": float(np.mean(after)),
-                "mean_risk_change": delta,
-                "expected_direction": expected,
-                "passed_directionality": bool(passed),
-            })
-        self.clear_interventions()
-        table = pd.DataFrame(rows)
-        scored = table[table["expected_direction"] != 0]
-        score = float(scored["passed_directionality"].mean()) if len(scored) else float("nan")
-        return score, table
+        from .conformity import score_conformity
+
+        scores, table = score_conformity(
+            self, X, interventions, {"model": expected_directions}, threshold=responsive_threshold
+        )
+        return scores["model"], table.rename(columns={
+            "expected_direction_model": "expected_direction",
+            "scored_model": "scored",
+            "passes_model": "passed_directionality",
+        })
 
 
 def baseline_auroc_gap(
     bottleneck_auc: float,
     best_baseline_auc: float,
 ) -> float:
-    """Helper: returns the absolute AUROC gap used in the v0.1 acceptance criterion."""
+    """Helper: AUROC gap ``best_baseline_auc - bottleneck_auc`` (no acceptance rule implied)."""
     return float(best_baseline_auc - bottleneck_auc)
 
 
 def quick_auroc(model: MechanismBottleneckClassifier, X: pd.DataFrame, y: Iterable[int]) -> float:
     proba = model.predict_proba(X)[:, 1]
     return float(roc_auc_score(np.asarray(list(y), dtype=int), proba))
+
+
+def make_bottleneck_variant(
+    variant: str,
+    feature_cols: list[str],
+    bottleneck_cols: list[str],
+    seed: int,
+    *,
+    months: int = 72,
+    hazard_scale: float = 0.020,
+) -> MechanismBottleneckClassifier:
+    """Construct a standard MB-CNet variant for the specified prediction horizon."""
+    from .interventions import INTERVENTIONS
+
+    kwargs = dict(
+        bottleneck_units=bottleneck_cols,
+        feature_columns=feature_cols,
+        random_state=seed,
+    )
+    if variant == "v0_1":
+        return MechanismBottleneckClassifier(stage2_kind="calibrated_logistic", **kwargs)
+    if variant == "sign_constrained":
+        return MechanismBottleneckClassifier(stage2_kind="sign_constrained", **kwargs)
+    if variant == "sign_constrained_augmented":
+        return MechanismBottleneckClassifier(
+            stage2_kind="sign_constrained_augmented",
+            augment_interventions=INTERVENTIONS,
+            augment_latent_risk_fn=starter_kit_latent_risk,
+            augment_hazard_scale=hazard_scale,
+            augment_months=months,
+            augment_samples_per_intervention=2,
+            **kwargs,
+        )
+    raise ValueError(f"unknown MB-CNet variant: {variant!r}")

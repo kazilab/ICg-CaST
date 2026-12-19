@@ -1,10 +1,7 @@
 """Cross-species human-relevance estimation.
 
-PLAN.md reference: section 9.4.
-
-The Human Relevance Transfer Index (HRTI) summarises whether key events
-observed in a rodent or in-vitro assay set are likely to translate to humans
-under a user-supplied conservation table::
+The Human Relevance Transfer Index (HRTI) counts active key events in a
+user-supplied conservation table::
 
     HRTI = conserved_human_KE_activation
           / (conserved_human_KE_activation + rodent_specific_KE_activation)
@@ -14,15 +11,16 @@ active in rodents but inactive in humans are reported separately and in a
 coverage-adjusted score, because they can represent species divergence rather
 than missing evidence.
 
-Inputs are intentionally explicit and column-typed: this module reasons about
-mechanism-level activations supplied by the caller. It does **not** wrap a
-classifier, look up KE conservation databases, or make regulatory claims.
+The caller supplies the labels and activations. This descriptive ratio
+does not estimate the probability of an effect in humans.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 
+import numpy as np
 import pandas as pd
 
 
@@ -31,7 +29,7 @@ class HRTIResult:
     """Result of an HRTI computation."""
 
     score: float
-    """Index value in ``[0, 1]``; ``nan`` when both numerators are zero."""
+    """Index value in ``[0, 1]`` or ``nan`` when the denominator is zero."""
 
     n_conserved_human: int
     """Count of key events flagged conserved between species **and** active in humans."""
@@ -58,8 +56,25 @@ class HRTIResult:
             "reasons": list(self.reasons),
         }
 
+    def to_frame(self) -> pd.DataFrame:
+        """Return the index and its component counts as a one-row export table."""
+        return pd.DataFrame([self.to_dict()])
 
-_REQUIRED_COLUMNS = {"key_event", "conservation", "human_activation", "rodent_activation"}
+
+_REQUIRED_COLUMNS = ("key_event", "conservation", "human_activation", "rodent_activation")
+
+
+def _finite_number(value: object, field: str) -> float:
+    invalid = f"{field} must be a finite number"
+    if not pd.api.types.is_scalar(value) or isinstance(value, (complex, np.complexfloating, np.timedelta64)):
+        raise ValueError(invalid)
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(invalid) from exc
+    if not isfinite(number):
+        raise ValueError(invalid)
+    return number
 
 
 def human_relevance_transfer_index(
@@ -73,7 +88,8 @@ def human_relevance_transfer_index(
             ``[key_event, conservation, human_activation, rodent_activation]``.
             ``conservation`` is one of ``"conserved"`` or ``"rodent_specific"``
             (other labels are treated as ``"unknown"`` and ignored in the
-            numerators).
+            counts). Each row contributes independently. Activations used
+            to classify a row must be finite.
         activation_threshold: an activation value at or above this is treated
             as "active". Values in ``[0, 1]`` are recommended.
 
@@ -86,47 +102,52 @@ def human_relevance_transfer_index(
         ``n_conserved_inactive_in_human`` and penalize
         ``coverage_adjusted_score``.
     """
-    missing = _REQUIRED_COLUMNS - set(table.columns)
+    missing = set(_REQUIRED_COLUMNS).difference(table.columns)
     if missing:
         raise KeyError(f"HRTI table missing required columns: {sorted(missing)}")
+    rows = table.loc[:, list(_REQUIRED_COLUMNS)]
+    if not rows.columns.is_unique:
+        raise ValueError("HRTI requires a single column for each required field")
+    threshold = _finite_number(activation_threshold, "activation_threshold")
 
     conserved_human = 0
     rodent_specific = 0
     conserved_inactive_in_human = 0
     reasons: list[str] = []
 
-    for row in table.to_dict(orient="records"):
-        key = str(row["key_event"])
-        conservation = str(row["conservation"]).strip().lower()
-        human_active = float(row["human_activation"]) >= activation_threshold
-        rodent_active = float(row["rodent_activation"]) >= activation_threshold
-
-        if conservation == "conserved" and human_active:
+    for key, label, human, rodent in rows.itertuples(index=False, name=None):
+        if not pd.api.types.is_scalar(key) or pd.isna(key) or not str(key).strip():
+            raise ValueError("HRTI requires a non-empty key_event for each row")
+        conservation = str(label).strip().lower()
+        if conservation not in {"conserved", "rodent_specific"}:
+            reasons.append(f"{key}: conservation '{conservation}' not scored")
+            continue
+        if conservation == "conserved" and _finite_number(human, f"{key}: human_activation") >= threshold:
             conserved_human += 1
             reasons.append(f"{key}: conserved KE active in human (+1 numerator)")
-        elif conservation == "rodent_specific" and rodent_active:
-            rodent_specific += 1
-            reasons.append(f"{key}: rodent-specific KE active (+1 denominator only)")
-        elif conservation == "conserved" and rodent_active and not human_active:
+            continue
+
+        rodent_active = _finite_number(rodent, f"{key}: rodent_activation") >= threshold
+        if conservation == "rodent_specific":
+            if rodent_active:
+                rodent_specific += 1
+                reasons.append(f"{key}: rodent-specific KE active (+1 denominator only)")
+            else:
+                reasons.append(f"{key}: rodent-specific but inactive (ignored)")
+        elif rodent_active:
             conserved_inactive_in_human += 1
             reasons.append(
                 f"{key}: conserved KE active in rodent but inactive in human "
                 "(coverage-adjusted denominator only)"
             )
-        elif conservation == "conserved" and not human_active:
-            reasons.append(f"{key}: conserved but inactive in both species (ignored)")
-        elif conservation == "rodent_specific" and not rodent_active:
-            reasons.append(f"{key}: rodent-specific but inactive (ignored)")
         else:
-            reasons.append(f"{key}: conservation '{conservation}' not scored")
+            reasons.append(f"{key}: conserved but inactive in both species (ignored)")
 
     denominator = conserved_human + rodent_specific
     score = float(conserved_human / denominator) if denominator else float("nan")
     adjusted_denominator = denominator + conserved_inactive_in_human
     coverage_adjusted_score = (
-        float(conserved_human / adjusted_denominator)
-        if adjusted_denominator
-        else float("nan")
+        float(conserved_human / adjusted_denominator) if adjusted_denominator else float("nan")
     )
     return HRTIResult(
         score=score,

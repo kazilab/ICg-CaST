@@ -3,19 +3,18 @@
 All recipe parameters (background RNG seed, gamma shape/scale, per-context
 boost magnitudes, the lower clip applied before normalisation) come from
 the coefficient registry — see :mod:`icg_cast.coefficients` and the
-``signatures.*`` block in ``materials/coefficient_cards.yaml``.
+``signatures.*`` block in ``icg_cast/data/coefficient_cards.yaml``.
 """
 
 from __future__ import annotations
 
-import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from .coefficients import register_registry_derived_cache
 from .coefficients import registry as _registry
+from .coefficients import registry_derived_cache
 
 if TYPE_CHECKING:
     from .calibration.bundle import CalibrationBundle
@@ -39,7 +38,7 @@ class _SignatureCoefficients:
     ox_tg: float
 
 
-@functools.cache
+@registry_derived_cache
 def _sig_coeffs() -> _SignatureCoefficients:
     r = _registry()
     g = r.get
@@ -59,9 +58,6 @@ def _sig_coeffs() -> _SignatureCoefficients:
         ox_ca_or_cg=g("signatures.oxidative_like.C_to_AorG_boost"),
         ox_tg=g("signatures.oxidative_like.T_to_G_boost"),
     )
-
-
-register_registry_derived_cache(_sig_coeffs.cache_clear)
 
 
 def mutation_context_labels() -> list[str]:

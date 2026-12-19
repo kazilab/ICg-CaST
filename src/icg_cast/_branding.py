@@ -29,7 +29,7 @@ DIST_NAME: str = "icg-cast"           # PyPI / pip install name
 IMPORT_NAME: str = "icg_cast"         # `import icg_cast`
 CLI_NAME: str = "icg-cast"            # console_scripts entry point
 
-VERSION: str = "0.1.0.dev0"
+VERSION: str = "0.1.0rc2"
 
 # ---- secondary identities ------------------------------------------------
 

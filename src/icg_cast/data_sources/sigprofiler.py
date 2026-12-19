@@ -4,15 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .common import DataSourceBundle, make_bundle, read_local_table
+from .common import DataSourceBundle, load_table_bundle
 
 
 def load_sigprofiler_activities(path: str | Path) -> DataSourceBundle:
     """Load a local SigProfiler activity table."""
-    data = read_local_table(path)
-    metadata = {
-        "adapter": "sigprofiler",
-        "row_count": int(len(data)),
-        "columns": list(data.columns),
-    }
-    return make_bundle(path, "SigProfilerExtractor", data, metadata=metadata)
+    bundle = load_table_bundle(path, "SigProfilerExtractor", "sigprofiler")
+    bundle.metadata["columns"] = list(bundle.data.columns)
+    return bundle

@@ -1,47 +1,33 @@
-"""CalibrationBundle: passive container of opt-in calibration overrides."""
+"""Opt-in calibration data shared by the simulator, graph and coefficient overlay."""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 from ..constants import KCC_NAMES
+from ._tables import calibration_table, finite_numbers
+from .signatures import _normalized_profiles
+
+
+def _check_records(rows: object, field_name: str) -> None:
+    if rows is not None and (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)):
+        raise ValueError(f"{field_name} must be a list of records")
 
 
 @dataclass
 class CalibrationBundle:
-    """Opt-in overrides for the synthetic simulator and theory graph.
+    """Optional overrides and their source records.
 
-    Each field is optional. Unset fields fall back to the default simulator
-    constants. The bundle is JSON-serialisable so a calibration produced by the
-    ``icg-cast calibrate`` CLI can be reused by later ``simulate`` / ``graph``
-    runs.
-
-    Attributes:
-        signature_labels: 96 trinucleotide context labels (must match the
-            simulator's mutation context order if used as a drop-in
-            replacement).
-        signature_profiles: mapping ``signature_name -> length-96 probability
-            vector``. The simulator references the toy names ``aging``,
-            ``SBS4_like``, ``SBS24_like``, ``SBS22_like``, ``oxidative_like``;
-            if you provide COSMIC-named profiles you must also pass a name map
-            or supply replacements for those toy keys.
-        archetype_kcc: mapping ``archetype_name -> 10-tuple of KCC values in
-            [0, 1]``. Overrides ``constants.ARCHETYPE_KCC`` when used.
-        transcript_module_priors: optional long-form table serialised as a list
-            of records, produced by ``calibrate_transcript_modules_from_lincs``.
-            Stored for downstream use; not currently wired into the simulator's
-            transcriptomic generation in v0.1.
-        graph_edges: optional list of ``{"source": str, "target": str, ...}``
-            records to merge into the default theory graph.
-        graph_node_attributes: optional ``node_id -> dict`` metadata merged
-            onto graph nodes.
-        provenance: ``adapter_name -> provenance dict`` from each input
-            ``DataSourceBundle``.
+    Signature profiles share 96 distinct context labels in file order. The
+    simulator aligns its own profiles to that order. Each archetype has one
+    activation per KCC. LINCS rows target a perturbagen and transcript module.
+    Graph edges and node attributes enrich the default theory graph.
     """
 
     signature_labels: list[str] | None = None
@@ -53,67 +39,100 @@ class CalibrationBundle:
     provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def signature_profile_arrays(self) -> tuple[list[str], dict[str, np.ndarray]] | None:
-        """Return ``(labels, profiles)`` as numpy arrays, or ``None`` if unset."""
-        if self.signature_labels is None or self.signature_profiles is None:
+        """Return the labels and normalized profiles, or None if both are unset."""
+        if self.signature_labels is None and self.signature_profiles is None:
             return None
-        if len(self.signature_labels) != 96:
-            raise ValueError("calibrated signature_labels must contain 96 entries")
-        profiles: dict[str, np.ndarray] = {}
-        for name, values in self.signature_profiles.items():
-            arr = np.asarray(values, dtype=float)
-            if arr.size != 96:
-                raise ValueError(f"signature {name!r} must have 96 entries; got {arr.size}")
-            if (arr < 0).any():
-                raise ValueError(f"signature {name!r} contains negative values")
-            total = float(arr.sum())
-            if not np.isfinite(total) or total <= 0:
-                raise ValueError(f"signature {name!r} has non-positive total mass")
-            profiles[name] = arr / total
-        return list(self.signature_labels), profiles
+        if self.signature_labels is None or self.signature_profiles is None:
+            raise ValueError("signature_labels and signature_profiles must be supplied together")
+        return _normalized_profiles(self.signature_labels, self.signature_profiles)
 
     def archetype_kcc_arrays(self) -> dict[str, tuple[float, ...]] | None:
-        """Return calibrated archetype KCC vectors validated to length 10 in ``[0, 1]``."""
-        if not self.archetype_kcc:
+        """Return a validated activation vector per calibrated archetype."""
+        if self.archetype_kcc is None:
             return None
-        out: dict[str, tuple[float, ...]] = {}
+        if not isinstance(self.archetype_kcc, dict):
+            raise ValueError("archetype_kcc must be a mapping of names to vectors")
+        out = {}
         for name, values in self.archetype_kcc.items():
-            arr = np.asarray(values, dtype=float)
-            if arr.size != len(KCC_NAMES):
-                raise ValueError(
-                    f"archetype {name!r} must have {len(KCC_NAMES)} KCC values; got {arr.size}"
-                )
-            if (arr < 0).any() or (arr > 1).any():
-                raise ValueError(f"archetype {name!r} has KCC values outside [0, 1]")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("archetype names must be non-empty strings")
+            try:
+                arr = np.asarray(values, dtype=float)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"archetype {name!r} must contain numeric KCC values") from exc
+            if arr.shape != (len(KCC_NAMES),):
+                raise ValueError(f"archetype {name!r} must have {len(KCC_NAMES)} KCC values in one vector")
+            if not np.isfinite(arr).all() or (arr < 0).any() or (arr > 1).any():
+                raise ValueError(f"archetype {name!r} must have finite KCC values in [0, 1]")
             out[name] = tuple(float(v) for v in arr)
-        return out
+        return out or None
+
+    def module_prior_table(self, *, require_counts: bool = False) -> pd.DataFrame | None:
+        """Validate LINCS priors. Only coefficient export requires mapped gene counts."""
+        rows = self.transcript_module_priors
+        _check_records(rows, "transcript_module_priors")
+        if not rows:
+            return None
+        frame = pd.DataFrame(rows)
+        keys = ("perturbagen", "module")
+        try:
+            priors = calibration_table(frame, source="LINCS priors", keys=keys, value="mean_score")
+        except KeyError as exc:
+            raise ValueError(str(exc)) from exc
+        for key in keys:
+            priors[key] = priors[key].astype(str)
+        if priors.duplicated(list(keys)).any():
+            raise ValueError("duplicate LINCS prior for the same perturbagen and module")
+        if "n_genes" in frame:
+            counts = finite_numbers(frame["n_genes"], source="LINCS priors")
+            has_bool = any(isinstance(n, (bool, np.bool_)) for n in frame["n_genes"])
+            if has_bool or (counts <= 0).any() or (counts % 1 != 0).any():
+                raise ValueError("LINCS n_genes must contain positive integers")
+            priors["n_genes"] = counts.map(int)
+        elif require_counts:
+            raise ValueError("LINCS n_genes is required for coefficient updates")
+        return priors
+
+    def validate_graph_fields(self) -> None:
+        """Check record containers before processing individual nodes and edges."""
+        _check_records(self.graph_edges, "graph_edges")
+        nodes = self.graph_node_attributes
+        if nodes is not None and (
+            not isinstance(nodes, dict) or not all(isinstance(attrs, dict) for attrs in nodes.values())
+        ):
+            raise ValueError("graph_node_attributes must map node IDs to attribute records")
+        if not isinstance(self.provenance, dict) or not all(
+            isinstance(p, dict) for p in self.provenance.values()
+        ):
+            raise ValueError("provenance must map source names to records")
+
+    def _validate(self) -> None:
+        self.signature_profile_arrays()
+        self.archetype_kcc_arrays()
+        self.module_prior_table()
+        self.validate_graph_fields()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "signature_labels": self.signature_labels,
-            "signature_profiles": self.signature_profiles,
-            "archetype_kcc": self.archetype_kcc,
-            "transcript_module_priors": self.transcript_module_priors,
-            "graph_edges": self.graph_edges,
-            "graph_node_attributes": self.graph_node_attributes,
-            "provenance": self.provenance,
-        }
+        return {f.name: getattr(self, f.name) for f in fields(self)}
 
     def save(self, path: str | Path) -> Path:
+        """Validate and serialize before writing, preserving an existing file on errors."""
+        self._validate()
+        content = json.dumps(self.to_dict(), indent=2, allow_nan=False) + "\n"
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        path.write_text(content, encoding="utf-8")
         return path
 
 
 def load_calibration_bundle(path: str | Path) -> CalibrationBundle:
-    """Load a previously-saved calibration bundle from JSON."""
+    """Load a full or partial calibration bundle, rejecting misspelled fields."""
     obj = json.loads(Path(path).read_text(encoding="utf-8"))
-    return CalibrationBundle(
-        signature_labels=obj.get("signature_labels"),
-        signature_profiles=obj.get("signature_profiles"),
-        archetype_kcc=obj.get("archetype_kcc"),
-        transcript_module_priors=obj.get("transcript_module_priors"),
-        graph_edges=obj.get("graph_edges"),
-        graph_node_attributes=obj.get("graph_node_attributes"),
-        provenance=obj.get("provenance", {}),
-    )
+    if not isinstance(obj, dict):
+        raise ValueError("calibration bundle must be a JSON object")
+    unknown = obj.keys() - {f.name for f in fields(CalibrationBundle)}
+    if unknown:
+        raise ValueError(f"unknown calibration bundle fields: {sorted(unknown)}")
+    bundle = CalibrationBundle(**obj)
+    bundle._validate()
+    return bundle

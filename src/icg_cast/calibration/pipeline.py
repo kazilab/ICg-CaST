@@ -1,4 +1,4 @@
-"""Orchestrator: assemble a CalibrationBundle from multiple local sources."""
+"""Assemble a calibration bundle from local source files."""
 
 from __future__ import annotations
 
@@ -14,7 +14,9 @@ from ..data_sources import (
     load_lincs_signatures,
     load_toxcast_summary,
 )
+from ..data_sources.aopwiki import _aopwiki_edges
 from .bundle import CalibrationBundle
+from .graph_enrichment import _aopdb_nodes
 from .kcc_priors import calibrate_kcc_priors_from_toxcast
 from .modules import calibrate_transcript_modules_from_lincs
 from .signatures import calibrate_signatures_from_cosmic
@@ -45,6 +47,15 @@ def build_calibration_bundle(
     All inputs are optional. Each provided source contributes one slot of the
     bundle and an entry to ``bundle.provenance`` keyed by adapter name.
     """
+    if cosmic_path is None and (cosmic_name_map is not None or cosmic_signature_columns is not None):
+        raise ValueError("cosmic_path is required for COSMIC signature selection or renaming")
+    if lincs_path is None and (lincs_metadata_path is not None or lincs_module_map is not None):
+        raise ValueError("lincs_path is required for LINCS metadata or module mapping")
+    if toxcast_path is None and toxcast_mapping is not None:
+        raise ValueError("toxcast_path is required for a ToxCast mapping")
+    if aopdb_path is None and aopdb_table is not None:
+        raise ValueError("aopdb_path is required for an AOP-DB table")
+
     bundle = CalibrationBundle()
 
     if cosmic_path is not None:
@@ -88,26 +99,15 @@ def build_calibration_bundle(
 
     if aopwiki_path is not None:
         aopwiki = load_aopwiki_export(aopwiki_path)
-        bundle.graph_edges = aopwiki.data.to_dict(orient="records")
+        bundle.graph_edges = _aopwiki_edges(aopwiki)
         bundle.provenance["aopwiki"] = dict(aopwiki.provenance)
 
     if aopdb_path is not None:
         aopdb = load_aopdb_export(aopdb_path, table=aopdb_table)
-        node_col = None
-        for candidate in ("node_id", "node", "id", "name"):
-            if candidate in aopdb.data.columns:
-                node_col = candidate
-                break
+        node_col = next((c for c in ("node_id", "node", "id", "name") if c in aopdb.data), None)
         if node_col is None:
-            raise ValueError(
-                "AOP-DB export must contain one of: node_id, node, id, name"
-            )
-        attributes: dict[str, dict[str, object]] = {}
-        for row in aopdb.data.to_dict(orient="records"):
-            key = str(row[node_col])
-            attrs = {k: v for k, v in row.items() if k != node_col}
-            attributes.setdefault(key, {}).update(attrs)
-        bundle.graph_node_attributes = attributes
+            raise ValueError("AOP-DB export must contain one of: node_id, node, id, name")
+        bundle.graph_node_attributes = _aopdb_nodes(aopdb, node_col)
         bundle.provenance["aopdb"] = dict(aopdb.provenance)
 
     return bundle

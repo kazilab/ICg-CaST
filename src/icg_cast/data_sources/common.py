@@ -7,13 +7,17 @@ import json
 import re
 import sqlite3
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-REMOTE_PREFIXES = ("http://", "https://", "ftp://", "s3://", "gs://")
+# Path objects can collapse the double slash in a URL. Exclude drive letters.
+_URI_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:[/\\]")
+_SOURCE_KEY = re.compile(r"[A-Za-z0-9_.-]+")
+_SQLITE_SUFFIXES = {".sqlite", ".sqlite3", ".db"}
 PROVENANCE_SCHEMA_VERSION = "0.1"
 PROVENANCE_REQUIRED_FIELDS: tuple[str, ...] = (
     "source_name",
@@ -66,16 +70,19 @@ def validate_provenance_record(
     missing = [field for field in PROVENANCE_REQUIRED_FIELDS if field not in record]
     if missing:
         raise ValueError(f"{context} missing required fields: {missing}")
+    extra = set(record).difference(PROVENANCE_REQUIRED_FIELDS)
+    if extra:
+        raise ValueError(f"{context} has unknown fields: {sorted(map(str, extra))}")
 
     out: dict[str, str] = {}
     for field_name in PROVENANCE_REQUIRED_FIELDS:
-        value = str(record[field_name]).strip()
-        if not value:
+        value = record[field_name]
+        if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{context}.{field_name} must be a non-empty string")
-        out[field_name] = value
+        out[field_name] = value.strip()
 
-    if out["local_file"].startswith(REMOTE_PREFIXES):
-        raise ValueError(f"{context}.local_file must be a local path, not a remote URL")
+    if _URI_PREFIX.match(out["local_file"]):
+        raise ValueError(f"{context}.local_file must be a local path")
     if not _SHA256_PATTERN.fullmatch(out["sha256"]):
         raise ValueError(f"{context}.sha256 must be a lowercase 64-character SHA-256 digest")
     return out
@@ -85,11 +92,10 @@ def validate_calibration_provenance(payload: Mapping[str, Any]) -> dict[str, Any
     """Validate a full ``calibration_provenance.json`` payload."""
     if not isinstance(payload, Mapping):
         raise ValueError("calibration provenance must be a mapping")
-    version = str(payload.get("schema_version", "")).strip()
+    version = payload.get("schema_version")
     if version != PROVENANCE_SCHEMA_VERSION:
         raise ValueError(
-            "calibration provenance schema_version must be "
-            f"{PROVENANCE_SCHEMA_VERSION!r}; got {version!r}"
+            f"calibration provenance schema_version must be {PROVENANCE_SCHEMA_VERSION!r}; got {version!r}"
         )
 
     out: dict[str, Any] = {"schema_version": PROVENANCE_SCHEMA_VERSION}
@@ -101,7 +107,9 @@ def validate_calibration_provenance(payload: Mapping[str, Any]) -> dict[str, Any
                 raise ValueError("calibration provenance coefficient_updates must be a mapping or null")
             out[key] = dict(value) if isinstance(value, Mapping) else None
             continue
-        out[str(key)] = validate_provenance_record(
+        if not isinstance(key, str) or not _SOURCE_KEY.fullmatch(key):
+            raise ValueError(f"invalid calibration provenance source name: {key!r}")
+        out[key] = validate_provenance_record(
             value,
             context=f"calibration_provenance.{key}",
         )
@@ -117,23 +125,18 @@ def calibration_provenance_payload(
     if not isinstance(sources, Mapping):
         raise ValueError("calibration provenance sources must be a mapping")
 
-    payload: dict[str, Any] = {"schema_version": PROVENANCE_SCHEMA_VERSION}
-    for name, record in sources.items():
-        if name in {"schema_version", "coefficient_updates"}:
+    for name in ("schema_version", "coefficient_updates"):
+        if name in sources:
             raise ValueError(f"{name!r} is reserved and cannot be used as a source name")
-        payload[str(name)] = validate_provenance_record(
-            record,
-            context=f"calibration_provenance.{name}",
-        )
+    payload: dict[str, Any] = {"schema_version": PROVENANCE_SCHEMA_VERSION, **sources}
     if coefficient_updates is not None:
-        payload["coefficient_updates"] = dict(coefficient_updates)
+        payload["coefficient_updates"] = coefficient_updates
     return validate_calibration_provenance(payload)
 
 
 def require_local_file(path: str | Path) -> Path:
-    """Return a resolved local file path or raise for URLs/missing files."""
-    path_str = str(path)
-    if path_str.startswith(REMOTE_PREFIXES):
+    """Check that the path identifies an existing local file."""
+    if _URI_PREFIX.match(str(path).strip()):
         raise ValueError("data-source adapters accept local files only; URLs are not fetched")
     local = Path(path).expanduser()
     if not local.exists():
@@ -162,7 +165,7 @@ def provenance_for(
     citation: str = "maintainer must fill",
 ) -> dict[str, str]:
     """Build a provenance dictionary for a local file."""
-    local = require_local_file(path)
+    local = Path(path).expanduser()
     return Provenance(
         source_name=source_name,
         source_version=source_version,
@@ -174,10 +177,36 @@ def provenance_for(
     ).to_dict()
 
 
+def _read_sqlite(local: Path, table: str | None) -> pd.DataFrame:
+    """Select a user table or a named view, keeping the input read-only."""
+    uri = local.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as con:
+        query = "SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND "
+        if table is None:
+            row = con.execute(query + "type='table' ORDER BY name LIMIT 1").fetchone()
+            if row is None:
+                raise ValueError(f"SQLite file contains no user tables: {local}")
+        else:
+            row = con.execute(
+                query + "type IN ('table', 'view') AND name = ? COLLATE NOCASE", (table,)
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown SQLite table or view {table!r} in {local}")
+        # Identifiers cannot be bound as SQL parameters. Use the catalog name.
+        quoted = row[0].replace('"', '""')
+        data = pd.read_sql_query(f'SELECT * FROM "{quoted}"', con)
+        data.attrs["sqlite_table"] = row[0]
+        return data
+
+
 def read_local_table(path: str | Path, table: str | None = None) -> pd.DataFrame:
     """Read a local CSV/TSV/JSON/JSONL/SQLite table into a DataFrame."""
     local = require_local_file(path)
     suffix = local.suffix.lower()
+    if suffix in _SQLITE_SUFFIXES:
+        return _read_sqlite(local, table)
+    if table is not None:
+        raise ValueError("table selection is only available for SQLite files")
     if suffix == ".csv":
         return pd.read_csv(local)
     if suffix in {".tsv", ".txt"}:
@@ -192,17 +221,6 @@ def read_local_table(path: str | Path, table: str | None = None) -> pd.DataFrame
         raise ValueError(f"unsupported JSON top-level object in {local}")
     if suffix in {".jsonl", ".ndjson"}:
         return pd.read_json(local, lines=True)
-    if suffix in {".sqlite", ".sqlite3", ".db"}:
-        with sqlite3.connect(local) as con:
-            if table is None:
-                names = pd.read_sql_query(
-                    "select name from sqlite_master where type='table' order by name",
-                    con,
-                )["name"].tolist()
-                if not names:
-                    raise ValueError(f"SQLite file contains no tables: {local}")
-                table = str(names[0])
-            return pd.read_sql_query(f'select * from "{table}"', con)
     raise ValueError(f"unsupported local table format: {local.suffix}")
 
 
@@ -229,3 +247,19 @@ def make_bundle(
         ),
         metadata=dict(metadata or {}),
     )
+
+
+def load_table_bundle(
+    path: str | Path, source_name: str, adapter: str, *, table: str | None = None
+) -> DataSourceBundle:
+    """Load a single source table with the standard row count and provenance."""
+    data = read_local_table(path, table=table)
+    return make_bundle(path, source_name, data, metadata={"adapter": adapter, "row_count": len(data)})
+
+
+def optional_table_summary(path: str | Path | None, key: str) -> dict[str, Any]:
+    """Describe a companion file without merging it into the primary table."""
+    if path is None:
+        return {f"{key}_rows": 0}
+    data = read_local_table(path)
+    return {f"{key}_rows": len(data), f"{key}_columns": list(data.columns)}

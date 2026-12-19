@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Literal
 
 CouplingMode = Literal["linear", "nonlinear"]
@@ -132,11 +132,13 @@ def load_variant(name: str) -> DGPVariant:
         raise KeyError(
             f"unknown DGP variant: {name!r}. registered: {sorted(_REGISTRY)}"
         )
-    return _REGISTRY[name]
+    # A frozen dataclass still allows edits inside its mutable metadata.
+    variant = _REGISTRY[name]
+    return replace(variant, extra=dict(variant.extra))
 
 
 def register_variant(variant: DGPVariant) -> None:
-    """Register a new variant. Useful for adding research variants in user code."""
+    """Register research metadata. Executable generators are listed separately."""
     if variant.name in _REGISTRY:
         raise ValueError(f"variant already registered: {variant.name!r}")
-    _REGISTRY[variant.name] = variant
+    _REGISTRY[variant.name] = replace(variant, extra=dict(variant.extra))

@@ -1,9 +1,4 @@
-"""Registry-backed biological risk equation.
-
-This function intentionally shares the oracle's functional form, but its
-coefficients are loaded from the active coefficient registry and can therefore
-change under prior sampling or calibration.
-"""
+"""Evaluate final-state risk using the active or sampled coefficient registry."""
 
 from __future__ import annotations
 
@@ -14,77 +9,88 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit
 
-from icg_cast.coefficients import registry as _registry
-from icg_cast.coefficients import sampled_registry, use_registry
-from icg_cast.oracle.reference_risk_oracle import _column, _infer_n
+from ..coefficients import registry, sampled_registry
+from ..oracle.reference_risk_oracle import _ALIASES
 
 BIOLOGY_VERSION = "v0.2-registry-backed"
 
+# Share the oracle's state names while allowing partial inputs here.
+_STATE_KEYS = {name: key for key, names in _ALIASES.items() for name in names}
+_States = pd.DataFrame | pd.Series | Mapping[str, Any]
 
-def _coefficients() -> dict[str, float]:
-    r = _registry()
-    return {
-        "intercept": r.get("dynamics.latent_risk.intercept"),
-        "dna": r.get("dynamics.latent_risk.dna_coupling"),
-        "ros": r.get("dynamics.latent_risk.ros_coupling"),
-        "inflammation": r.get("dynamics.latent_risk.inflammation_coupling"),
-        "proliferation": r.get("dynamics.latent_risk.proliferation_coupling"),
-        "epigenetic_age": r.get("dynamics.latent_risk.epigenetic_coupling"),
-        "driver": r.get("dynamics.latent_risk.driver_coupling"),
-        "clone": r.get("dynamics.latent_risk.clone_coupling"),
-        "immune": r.get("dynamics.latent_risk.immune_coupling"),
-    }
+
+def _state_values(states: _States | None, kwargs: Mapping[str, Any]) -> dict[str, np.ndarray]:
+    """Resolve aliases and check shapes before NumPy can broadcast across subjects."""
+    if states is not None and not isinstance(states, (pd.DataFrame, pd.Series, Mapping)):
+        raise TypeError("Pass states as a DataFrame, Series or mapping.")
+    if isinstance(states, pd.DataFrame) and kwargs:
+        raise ValueError("Put all state values in the DataFrame when scoring a table.")
+    source = {} if states is None else states
+    n = len(states) if isinstance(states, pd.DataFrame) else None
+    zero = np.zeros(n) if n is not None else 0.0
+    overrides = {}
+    for name, value in kwargs.items():
+        key = _STATE_KEYS.get(name)
+        if key is None:
+            raise TypeError(f"Unknown state keyword {name!r}. Pass a mapping for records with extra fields.")
+        if key in overrides:
+            raise ValueError(f"Multiple keywords supplied for {key!r}.")
+        overrides[key] = value
+
+    values = {}
+    for key, names in _ALIASES.items():
+        raw = overrides[key] if key in overrides else next((source[k] for k in names if k in source), zero)
+        try:
+            x = np.atleast_1d(np.asarray(raw, dtype=float))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key!r} must contain numeric values.") from exc
+        if x.ndim > 1:
+            raise ValueError(f"{key!r} must be one-dimensional. Check for duplicate columns.")
+        if x.size != 1:
+            if n is not None and x.size != n:
+                raise ValueError(f"{key!r} has {x.size} values, expected {n} subjects.")
+            n = x.size
+        if not np.isfinite(x).all():
+            raise ValueError(f"{key!r} must contain only finite values.")
+        values[key] = np.maximum(x, 0.0)
+    return values
 
 
 def biological_risk_equation(
-    states: pd.DataFrame | Mapping[str, Any] | None = None,
+    states: _States | None = None,
     *,
     use_priors: bool = False,
     seed: int | None = None,
     **kwargs: Any,
 ) -> np.ndarray | float:
-    """Return biological risk for final qAOP state values.
+    """Return final-state risk for one subject or a batch in input order.
 
-    Args:
-        states: DataFrame with ``state_final_*`` columns or a mapping of state
-            names to values. Omit it and pass state values as keyword args for
-            scalar calls.
-        use_priors: Draw one seedable coefficient-prior realization before
-            evaluating the equation.
-        seed: Seed used when ``use_priors=True``.
+    Pass a DataFrame, a row or a mapping of state names to values. Named
+    states can also be supplied as keywords, overriding values in a mapping.
+    Extra record fields are ignored. Omitted states default to zero and
+    finite negative values are clipped to zero. Scalars and one-element
+    vectors broadcast across subjects.
 
-    Omitted state values are treated as zero at this biological boundary. The
-    ``clone_fraction`` term follows the frozen functional form and remains
-    linear because clone fraction is defined on ``[0, 1]``.
+    With ``use_priors=True``, draw one registry for the entire call using
+    ``seed``. The caller's active registry and its caches remain unchanged.
+    A DataFrame always returns a vector. Other single-subject inputs return
+    a float.
     """
-    if use_priors:
-        with use_registry(sampled_registry(seed=seed)):
-            return biological_risk_equation(states, use_priors=False, **kwargs)
-
-    n = _infer_n(states, kwargs)
-    c = _coefficients()
-    dna = _column(states, kwargs, "dna_adducts", n, strict=False)
-    ros = _column(states, kwargs, "ros", n, strict=False)
-    inflammation = _column(states, kwargs, "inflammation", n, strict=False)
-    epigenetic_age = _column(states, kwargs, "epigenetic_age", n, strict=False)
-    proliferation = _column(states, kwargs, "proliferation", n, strict=False)
-    drivers = _column(states, kwargs, "driver_count", n, strict=False)
-    clone = _column(states, kwargs, "clone_fraction", n, strict=False)
-    immune = _column(states, kwargs, "immune_clearance", n, strict=False)
-
+    state = _state_values(states, kwargs)
+    coefficients = sampled_registry(seed=seed) if use_priors else registry()
     risk = expit(
-        c["intercept"]
-        + c["dna"] * np.log1p(dna)
-        + c["ros"] * np.log1p(ros)
-        + c["inflammation"] * np.log1p(inflammation)
-        + c["proliferation"] * proliferation
-        + c["epigenetic_age"] * np.log1p(epigenetic_age)
-        + c["driver"] * np.log1p(drivers)
-        + c["clone"] * clone
-        + c["immune"] * immune
+        coefficients.get("dynamics.latent_risk.intercept")
+        + coefficients.get("dynamics.latent_risk.dna_coupling") * np.log1p(state["dna_adducts"])
+        + coefficients.get("dynamics.latent_risk.ros_coupling") * np.log1p(state["ros"])
+        + coefficients.get("dynamics.latent_risk.inflammation_coupling") * np.log1p(state["inflammation"])
+        + coefficients.get("dynamics.latent_risk.proliferation_coupling") * state["proliferation"]
+        + coefficients.get("dynamics.latent_risk.epigenetic_coupling") * np.log1p(state["epigenetic_age"])
+        + coefficients.get("dynamics.latent_risk.driver_coupling") * np.log1p(state["driver_count"])
+        + coefficients.get("dynamics.latent_risk.clone_coupling") * state["clone_fraction"]
+        + coefficients.get("dynamics.latent_risk.immune_coupling") * state["immune_clearance"]
     )
     if risk.size == 1 and not isinstance(states, pd.DataFrame):
-        return float(risk[0])
+        return float(risk.item())
     return risk
 
 

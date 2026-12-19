@@ -7,7 +7,9 @@ override the spread or bounds for a specific coefficient.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -40,13 +42,24 @@ def prior_sigma_for_evidence(evidence_level: str) -> float:
         raise ValueError(f"unknown evidence level: {evidence_level!r}") from exc
 
 
+def _scalar_distribution(center: float) -> str:
+    if not np.isfinite(center):
+        raise ValueError("prior center must be finite")
+    if 0.0 < center < 1.0:
+        return "logit_normal"
+    if center > 0.0:
+        return "lognormal"
+    if center < 0.0:
+        return "signed_lognormal"
+    return "normal"
+
+
 def get_prior_params(evidence_level: str, median: float | int = 1.0) -> dict[str, float | str]:
-    """Compatibility helper describing the default scalar prior for an evidence level."""
-    sigma = prior_sigma_for_evidence(evidence_level)
-    distribution = "lognormal" if float(median) > 0 else "signed_lognormal"
-    if 0.0 < float(median) < 1.0:
-        distribution = "logit_normal"
-    return {"distribution": distribution, "sigma": sigma}
+    """Describe the automatic prior for a non-structural scalar coefficient."""
+    return {
+        "distribution": _scalar_distribution(float(median)),
+        "sigma": prior_sigma_for_evidence(evidence_level),
+    }
 
 
 def _concentration_for_evidence(evidence_level: str) -> float:
@@ -64,91 +77,97 @@ def _is_structural_fixed(card: CoefficientCard) -> bool:
     return name.endswith(fixed_suffixes)
 
 
-def _params_float(params: dict[str, Any], key: str, default: float) -> float:
-    value = params.get(key, default)
-    return float(value)
+def _params_float(params: Mapping[str, Any], key: str, default: float) -> float:
+    if key not in params:
+        return default
+    try:
+        value = float(params[key])
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"prior {key} must be a finite number") from exc
+    if not np.isfinite(value):
+        raise ValueError(f"prior {key} must be finite")
+    if key in {"sigma", "scale"} and value < 0:
+        raise ValueError(f"prior {key} must be non-negative")
+    return value
+
+
+def _clip_to_bounds(sampled: np.ndarray, params: Mapping[str, Any]) -> np.ndarray:
+    """Apply bounds on the original coefficient scale, including its sign."""
+    if params.get("low") is None and params.get("high") is None:
+        return sampled
+    low = -np.inf if params.get("low") is None else _params_float(params, "low", -np.inf)
+    high = np.inf if params.get("high") is None else _params_float(params, "high", np.inf)
+    if low > high:
+        raise ValueError("prior low cannot exceed high")
+    return np.clip(sampled, low, high)
 
 
 def _normal_sample(
     values: np.ndarray,
-    rng: np.random.Generator,
+    normal: Callable[..., np.ndarray],
     *,
     sigma: float,
-    params: dict[str, Any],
+    params: Mapping[str, Any],
 ) -> np.ndarray:
     sd = params.get("sd")
     if sd is None:
         scale = _params_float(params, "scale", 1.0)
         sd_arr = np.maximum(np.abs(values) * sigma, sigma * scale)
     else:
-        sd_arr = np.asarray(sd, dtype=float)
-    sampled = rng.normal(values, sd_arr)
-    low = params.get("low")
-    high = params.get("high")
-    if low is not None or high is not None:
-        sampled = np.clip(
-            sampled,
-            -np.inf if low is None else float(low),
-            np.inf if high is None else float(high),
-        )
-    return sampled
+        try:
+            sd_arr = np.broadcast_to(np.asarray(sd, dtype=float), values.shape)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("prior sd must be numeric and match the coefficient shape") from exc
+        if not np.isfinite(sd_arr).all() or np.any(sd_arr < 0):
+            raise ValueError("prior sd must be finite and non-negative")
+    return _clip_to_bounds(normal(values, sd_arr), params)
 
 
 def _lognormal_sample(
     values: np.ndarray,
-    rng: np.random.Generator,
+    normal: Callable[..., np.ndarray] | np.random.Generator,
     *,
     sigma: float,
-    params: dict[str, Any],
+    params: Mapping[str, Any],
 ) -> np.ndarray:
-    """Multiplicative lognormal perturbation: ``values * exp(N(0, sigma))``.
+    """Apply log-scale sigma or use an additive normal draw for absolute sd.
 
-    ``params["sigma"]`` overrides the evidence-level spread on the *log* scale.
-    ``params["sd"]``, if supplied, is interpreted as an absolute standard
-    deviation on the *original* scale and the draw is routed to
-    :func:`_normal_sample` instead (the two parameterisations are unit-
-    incompatible — additive normal on the original scale vs. multiplicative
-    lognormal — and were previously silently mixed).
+    The study sensitivity code passes its Generator directly. Correlated
+    draws supply a callable that reuses a precomputed latent normal.
     """
+    if isinstance(normal, np.random.Generator):
+        normal = normal.normal
     if "sd" in params:
-        return _normal_sample(values, rng, sigma=sigma, params=params)
+        return _normal_sample(values, normal, sigma=sigma, params=params)
     sigma = _params_float(params, "sigma", sigma)
-    sampled = values * np.exp(rng.normal(0.0, sigma, size=values.shape))
-    low = params.get("low")
-    high = params.get("high")
-    if low is not None or high is not None:
-        sampled = np.clip(
-            sampled,
-            -np.inf if low is None else float(low),
-            np.inf if high is None else float(high),
-        )
-    return sampled
+    with np.errstate(over="ignore", invalid="ignore"):
+        sampled = values * np.exp(normal(0.0, sigma, size=values.shape))
+    return _clip_to_bounds(sampled, params)
 
 
 def _signed_lognormal_sample(
     values: np.ndarray,
-    rng: np.random.Generator,
+    normal: Callable[..., np.ndarray],
     *,
     sigma: float,
-    params: dict[str, Any],
+    params: Mapping[str, Any],
 ) -> np.ndarray:
+    unbounded = {key: value for key, value in params.items() if key not in ("low", "high")}
+    sampled = np.sign(values) * _lognormal_sample(np.abs(values), normal, sigma=sigma, params=unbounded)
     zero_mask = values == 0.0
-    sampled = np.sign(values) * _lognormal_sample(
-        np.abs(values), rng, sigma=sigma, params=params
-    )
     if np.any(zero_mask):
-        sampled[zero_mask] = _normal_sample(
-            values[zero_mask], rng, sigma=sigma, params=params
-        )
-    return sampled
+        if unbounded.get("sd") is not None:
+            unbounded["sd"] = np.broadcast_to(unbounded["sd"], values.shape)[zero_mask]
+        sampled[zero_mask] = _normal_sample(values[zero_mask], normal, sigma=sigma, params=unbounded)
+    return _clip_to_bounds(sampled, params)
 
 
 def _logit_normal_sample(
     values: np.ndarray,
-    rng: np.random.Generator,
+    normal: Callable[..., np.ndarray],
     *,
     sigma: float,
-    params: dict[str, Any],
+    params: Mapping[str, Any],
 ) -> np.ndarray:
     sigma = _params_float(params, "sigma", sigma)
     low = _params_float(params, "low", 0.0)
@@ -156,8 +175,10 @@ def _logit_normal_sample(
     if high <= low:
         raise ValueError(f"logit_normal high must be greater than low; got {low}, {high}")
     eps = _params_float(params, "eps", 1e-6)
+    if not 0.0 < eps < 0.5:
+        raise ValueError("logit_normal eps must be between 0 and 0.5, exclusive")
     scaled = np.clip((values - low) / (high - low), eps, 1.0 - eps)
-    sampled = expit(logit(scaled) + rng.normal(0.0, sigma, size=values.shape))
+    sampled = expit(logit(scaled) + normal(0.0, sigma, size=values.shape))
     return low + sampled * (high - low)
 
 
@@ -165,20 +186,22 @@ def _dirichlet_sample(
     values: np.ndarray,
     rng: np.random.Generator,
     *,
-    params: dict[str, Any],
+    params: Mapping[str, Any],
     evidence_level: str,
 ) -> np.ndarray:
     if np.any(values < 0):
         raise ValueError("dirichlet prior requires non-negative values")
     total = float(values.sum())
-    if total <= 0.0:
-        raise ValueError("dirichlet prior requires at least one positive value")
+    if not np.isfinite(total) or total <= 0.0:
+        raise ValueError("dirichlet prior requires a finite positive total")
     probs = values / total
     concentration = _params_float(
         params,
         "concentration",
         _concentration_for_evidence(evidence_level),
     )
+    if concentration <= 0.0:
+        raise ValueError("dirichlet concentration must be positive")
     # Regularisation floor: ``rng.dirichlet`` requires strictly positive
     # alpha, so components with ``probs[i] ≈ 0`` would otherwise raise. The
     # floor at 1e-3 keeps the sampler well-defined for peaked priors at the
@@ -200,14 +223,7 @@ def _auto_distribution(card: CoefficientCard, values: np.ndarray) -> str:
         if np.all(values < 0.0):
             return "signed_lognormal"
         return "normal"
-    scalar = float(values.reshape(-1)[0])
-    if 0.0 < scalar < 1.0:
-        return "logit_normal"
-    if scalar > 0.0:
-        return "lognormal"
-    if scalar < 0.0:
-        return "signed_lognormal"
-    return "normal"
+    return _scalar_distribution(float(values.reshape(-1)[0]))
 
 
 def sample_card_prior(
@@ -215,36 +231,41 @@ def sample_card_prior(
     rng: np.random.Generator,
 ) -> float | int | str | tuple[float, ...]:
     """Draw one coefficient value from a card's prior distribution."""
+    return _draw_card(card, rng, rng.normal)
+
+
+def _draw_card(
+    card: CoefficientCard,
+    rng: np.random.Generator,
+    normal: Callable[..., np.ndarray],
+) -> float | int | str | tuple[float, ...]:
+    """Apply the same card transformations to independent and correlated normal draws."""
     if _is_structural_fixed(card) or card.prior_distribution == "fixed":
         return card.default_value
     sigma = prior_sigma_for_evidence(card.evidence_level)
-    params = dict(card.prior_params)
+    params = card.prior_params
     value = card.default_value
     values = np.asarray(value if isinstance(value, tuple) else [value], dtype=float)
     distribution = (
-        _auto_distribution(card, values)
-        if card.prior_distribution == "auto"
-        else card.prior_distribution
+        _auto_distribution(card, values) if card.prior_distribution == "auto" else card.prior_distribution
     )
-    if distribution == "fixed":
-        sampled = values
-    elif distribution == "normal":
-        sampled = _normal_sample(values, rng, sigma=sigma, params=params)
+    if distribution == "normal":
+        sampled = _normal_sample(values, normal, sigma=sigma, params=params)
     elif distribution == "lognormal":
         if np.any(values < 0.0):
             raise ValueError(f"{card.name!r} has negative value but lognormal prior")
-        sampled = _lognormal_sample(values, rng, sigma=sigma, params=params)
+        sampled = _lognormal_sample(values, normal, sigma=sigma, params=params)
     elif distribution == "signed_lognormal":
-        sampled = _signed_lognormal_sample(values, rng, sigma=sigma, params=params)
+        sampled = _signed_lognormal_sample(values, normal, sigma=sigma, params=params)
     elif distribution == "logit_normal":
-        sampled = _logit_normal_sample(values, rng, sigma=sigma, params=params)
+        sampled = _logit_normal_sample(values, normal, sigma=sigma, params=params)
     elif distribution == "dirichlet":
-        sampled = _dirichlet_sample(
-            values, rng, params=params, evidence_level=card.evidence_level
-        )
+        sampled = _dirichlet_sample(values, rng, params=params, evidence_level=card.evidence_level)
     else:  # registry validation should make this unreachable
         raise ValueError(f"unsupported prior distribution: {distribution!r}")
 
+    if not np.isfinite(sampled).all():
+        raise ValueError(f"prior draw for {card.name!r} must be finite")
     if isinstance(value, tuple):
         return tuple(float(x) for x in sampled)
     return float(sampled.reshape(-1)[0])
@@ -268,6 +289,64 @@ def sample_coefficient(
     return float(sample_card_prior(card, active_rng))
 
 
+def sample_coefficient_vector(
+    names: Sequence[str],
+    medians: Sequence[float],
+    evidence_levels: Sequence[str],
+    rng: np.random.Generator | None = None,
+    seed: int | None = None,
+) -> np.ndarray:
+    """Draw independent scalar priors in input order using a single random stream."""
+    return sample_correlated_coefficients(names, medians, evidence_levels, correlation=0, rng=rng, seed=seed)
+
+
+def _scalar_normal(z: float, loc, scale, size=None) -> np.ndarray:
+    """Rescale one standard-normal draw for a scalar card."""
+    return np.asarray(loc + scale * z).reshape((1,) if size is None else size)
+
+
+def sample_correlated_coefficients(
+    names: Sequence[str],
+    medians: Sequence[float],
+    evidence_levels: Sequence[str],
+    correlation: float = 0.6,
+    rng: np.random.Generator | None = None,
+    seed: int | None = None,
+) -> np.ndarray:
+    """Draw scalar priors with a common correlation between latent normal draws.
+
+    With n >= 2 the valid range is [-1/(n-1), 1]. Transformations can change
+    the correlation of the resulting coefficients. Structural constants stay fixed.
+    """
+    n = len(names)
+    if len(medians) != n or len(evidence_levels) != n:
+        raise ValueError("names, medians and evidence_levels must have the same length")
+    lower = -1.0 / (n - 1) if n >= 2 else -1.0
+    rho = float(correlation)
+    if not np.isfinite(rho) or not lower <= rho <= 1.0:
+        raise ValueError(f"correlation must be finite and in [{lower}, 1] for {n} coefficients")
+    cards = [
+        CoefficientCard(name=name, default_value=float(median), evidence_level=level)
+        for name, median, level in zip(names, medians, evidence_levels, strict=True)
+    ]
+    active_rng = np.random.default_rng(seed) if rng is None else rng
+    if n < 2 or rho == 0:
+        return np.asarray([sample_card_prior(card, active_rng) for card in cards], dtype=float)
+
+    # The equicorrelation matrix has two eigenspaces: the mean and the
+    # deviations from it. Scaling them separately also handles singular endpoints.
+    draws = active_rng.standard_normal(n)
+    mean = draws.mean()
+    z = np.sqrt(1 - rho) * (draws - mean) + np.sqrt(max(0.0, 1 + (n - 1) * rho)) * mean
+    return np.asarray(
+        [
+            _draw_card(card, active_rng, partial(_scalar_normal, draw))
+            for card, draw in zip(cards, z, strict=True)
+        ],
+        dtype=float,
+    )
+
+
 def sampled_registry(
     base: CoefficientRegistry | None = None,
     *,
@@ -276,8 +355,5 @@ def sampled_registry(
     """Return a registry whose numeric point values are sampled from priors."""
     source = registry() if base is None else base
     rng = np.random.default_rng(seed)
-    cards = [
-        replace(card, default_value=sample_card_prior(card, rng))
-        for card in source
-    ]
+    cards = [replace(card, default_value=sample_card_prior(card, rng)) for card in source]
     return CoefficientRegistry(cards, schema_version=source.schema_version)
