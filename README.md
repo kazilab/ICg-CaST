@@ -1,4 +1,7 @@
 # ICg-CaST
+<!-- PyPI version badge -->
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://icgcast.streamlit.app)
+<!-- PyPI version badge -->
 
 ICg-CaST is a Python package for synthetic carcinogenomics research. It provides
 causal-state simulation, mechanism-bottleneck models, and ICg-Bench, a
