@@ -3,14 +3,18 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from sklearn.linear_model import LogisticRegression
 
-from icg_cast import SimConfig, simulate_cohort
+from icg_cast import SimConfig, models, simulate_cohort
 from icg_cast.models import (
     biological_coherence_summary,
     calibration_metrics,
     evaluate_bundle,
+    evaluate_bundle_predictions,
     feature_sets,
+    predictive_metrics,
     train_baselines,
+    validate_binary_target,
     validate_no_target_leakage,
 )
 
@@ -109,6 +113,54 @@ def test_train_baselines_handles_partial_observability_nans() -> None:
     assert bundle["feature_set"] == "multiomics_plus_qAOP"
 
 
+@pytest.mark.parametrize("index", [np.arange(19, -1, -1), np.repeat(np.arange(10) + 100, 2)])
+def test_split_positions_keep_features_and_targets_aligned(index, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep one perfectly predictive feature so any label misalignment is visible at evaluation.
+    y = np.tile([0, 1], 10)
+    cohort = pd.DataFrame({"dose": y, "event": y}, index=index)
+    monkeypatch.setattr(models, "_baseline_models", lambda seed: {"logistic": LogisticRegression()})
+    monkeypatch.setattr(models, "feature_sets", lambda df, target: {"multiomics_plus_qAOP": ["dose"]})
+    metrics, _, _, bundle = train_baselines(cohort, seed=7, target="event")
+    assert sorted(bundle["train_index"] + bundle["test_index"]) == list(range(len(y)))
+    assert metrics.iloc[0]["roc_auc"] == 1
+    for heldout in (True, False):
+        prediction, calibration = evaluate_bundle_predictions(cohort, bundle, use_heldout=heldout)
+        assert prediction.iloc[0]["roc_auc"] == 1
+        assert prediction.iloc[0]["n"] == (len(bundle["test_index"]) if heldout else len(y))
+        full_metrics, full_calibration, _, _ = evaluate_bundle(cohort, bundle, use_heldout=heldout)
+        pd.testing.assert_frame_equal(prediction, full_metrics)
+        pd.testing.assert_frame_equal(calibration, full_calibration)
+
+
+@pytest.mark.parametrize("bad_label", [0.5, 2, -1, np.nan, np.inf, "unknown", pd.NA])
+def test_invalid_labels_are_rejected_before_integer_conversion(bad_label) -> None:
+    cohort = pd.DataFrame({"dose": [0.1, 0.9, 0.2], "event": [0, 1, bad_label]})
+    y = cohort["event"].to_numpy()
+    proba = cohort["dose"].to_numpy()
+    model = LogisticRegression().fit(cohort[["dose"]], [0, 1, 0])
+    bundle = {"model": model, "target": "event", "feature_columns": ["dose"]}
+    with pytest.raises(ValueError, match="finite binary labels"):
+        validate_binary_target(y)
+    with pytest.raises(ValueError, match="finite binary labels"):
+        train_baselines(cohort, seed=7, target="event")
+    with pytest.raises(ValueError, match="finite binary labels"):
+        evaluate_bundle(cohort, bundle)
+    with pytest.raises(ValueError, match="finite binary labels"):
+        predictive_metrics(y, proba)
+    with pytest.raises(ValueError, match="finite binary labels"):
+        calibration_metrics(y, proba)
+
+
+def test_single_class_labels_are_valid_only_for_calibration() -> None:
+    y = np.zeros(2)
+    proba = np.array([0.1, 0.2])
+    assert calibration_metrics(y, proba).iloc[-1]["observed_event_rate"] == 0
+    with pytest.raises(ValueError, match="one class"):
+        predictive_metrics(y, proba)
+    with pytest.raises(ValueError, match="non-empty"):
+        validate_binary_target(np.array([]))
+
+
 def test_evaluate_bundle_output_schema(trained_outputs) -> None:
     cohort, _metrics, _importance, _counterfactual, bundle = trained_outputs
     metrics, calibration, counterfactual, coherence = evaluate_bundle(cohort, bundle)
@@ -200,3 +252,17 @@ def test_biological_coherence_summary_scores_directionality() -> None:
     assert summary["tested_intervention_count"].iloc[0] == 2
     assert summary["correct_direction_count"].iloc[0] == 1
     assert summary["biological_coherence_score"].iloc[0] == pytest.approx(0.5)
+
+
+def test_effect_weights_use_magnitude_of_mean_signed_change() -> None:
+    table = pd.DataFrame(
+        {
+            "expected_direction": [-1, -1, -1],
+            "observed_direction": [-1, 0, 1],
+            "mean_signed_risk_change": [-0.12, 0, 0.04],
+            "mean_risk_change_magnitude": [0.20, 0.40, 0.05],
+        }
+    )
+    summary = biological_coherence_summary(table).iloc[0]
+    assert summary["biological_coherence_score"] == pytest.approx(1 / 3)
+    assert summary["effect_weighted_coherence"] == pytest.approx(0.75)

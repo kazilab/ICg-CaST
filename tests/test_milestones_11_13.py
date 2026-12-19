@@ -7,7 +7,11 @@ import pandas as pd
 
 from icg_cast import SimConfig, simulate_cohort
 from icg_cast.audit.coefficient_sensitivity import run_coefficient_sensitivity_audit
-from icg_cast.audit.validate_reviews import validate_coefficient_reviews
+from icg_cast.audit.validate_reviews import (
+    bundled_review_path,
+    check_coefficient_reviews,
+    read_review_table,
+)
 from icg_cast.biology.biological_risk_equation import biological_risk_equation
 from icg_cast.bottleneck import starter_kit_latent_risk
 from icg_cast.coefficients import registry
@@ -50,8 +54,7 @@ def test_coefficient_sensitivity_audit_changes_coefficients_and_writes_outputs(t
 
 
 def test_default_coefficient_review_file_has_required_columns() -> None:
-    review_path = Path("materials/coefficient_review.csv")
-    review = pd.read_csv(review_path)
+    review = read_review_table(bundled_review_path())
     assert {"coefficient", "reviewed_by", "review_date", "decision", "dissent_notes"} <= set(
         review.columns
     )
@@ -60,6 +63,10 @@ def test_default_coefficient_review_file_has_required_columns() -> None:
 
 
 def test_review_validator_checks_load_bearing_rows(tmp_path: Path) -> None:
+    """A load-bearing flag makes the coefficient required; approval tracks its decision.
+
+    The full approval-gate fixtures live in test_review_validation.py.
+    """
     flags = tmp_path / "flags.csv"
     pd.DataFrame(
         [
@@ -69,9 +76,11 @@ def test_review_validator_checks_load_bearing_rows(tmp_path: Path) -> None:
             }
         ]
     ).to_csv(flags, index=False)
-    assert validate_coefficient_reviews(
-        review_file="materials/coefficient_review.csv",
-        flags_file=str(flags),
-    )
+    report = check_coefficient_reviews(flags_file=flags)
+    assert report.required == ("dynamics.latent_risk.clone_coupling",)
+    assert report.structurally_valid
+    review = read_review_table(bundled_review_path()).set_index("coefficient")
+    decision = review.loc["dynamics.latent_risk.clone_coupling", "decision"]
+    assert ("not_approved" in report.codes) == (decision != "approved")
     assert "dynamics.latent_risk.clone_coupling" in registry()
 

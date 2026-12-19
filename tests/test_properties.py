@@ -47,7 +47,9 @@ else:
         cohort, trajectories = simulate_cohort(cfg)
 
         assert len(cohort) == cfg.n
-        assert {"low", "median", "high"} <= set(trajectories)
+        # Both backends retain one representative trajectory per archetype present.
+        assert trajectories
+        assert set(trajectories) <= set(cohort["chemical_archetype"])
         assert cohort["high_risk_transition_state"].isin([0, 1]).all()
         _assert_bounded_finite(cohort["future_event_probability"], low=0.0, high=1.0)
 

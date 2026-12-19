@@ -132,6 +132,10 @@ def test_train_and_evaluate_cli_write_outputs(tmp_path: Path) -> None:
     assert (outdir / "permutation_importance.csv").exists()
     assert (outdir / "model_bundle.joblib").exists()
     assert (outdir / "model_card.md").exists()
+    training_files = {
+        name: (outdir / name).read_bytes()
+        for name in ("model_card.md", "counterfactual_tests.csv", "biological_coherence.csv")
+    }
 
     evaluate = subprocess.run(
         [
@@ -155,6 +159,11 @@ def test_train_and_evaluate_cli_write_outputs(tmp_path: Path) -> None:
     assert (outdir / "evaluation_metrics.csv").exists()
     assert (outdir / "calibration_metrics.csv").exists()
     assert (outdir / "biological_coherence.csv").exists()
+    assert "stored test split" in (outdir / "evaluation_model_card.md").read_text(encoding="utf-8")
+    assert (outdir / "evaluation_counterfactual_tests.csv").exists()
+    assert (outdir / "evaluation_biological_coherence.csv").exists()
+    for name, contents in training_files.items():
+        assert (outdir / name).read_bytes() == contents
 
 
 def test_calibrate_cli_builds_bundle_from_local_mock_files(tmp_path: Path) -> None:
@@ -278,6 +287,8 @@ def test_make_demo_cli_writes_reproducible_demo_outputs(tmp_path: Path) -> None:
         "permutation_importance.csv",
         "model_bundle.joblib",
         "evaluation_metrics.csv",
+        "evaluation_counterfactual_tests.csv",
+        "evaluation_biological_coherence.csv",
         "calibration_metrics.csv",
         "icg_theory_graph.graphml",
         "icg_theory_graph_edges.json",
@@ -290,3 +301,14 @@ def test_make_demo_cli_writes_reproducible_demo_outputs(tmp_path: Path) -> None:
     assert manifest["steps"] == ["simulate", "train", "evaluate", "graph", "plots"]
     assert manifest["parameters"]["seed"] == 7
     assert manifest["synthetic_only"] is True
+
+
+def test_legacy_bench_commands_point_to_the_study(capsys):
+    from icg_cast import cli
+
+    for command, script in (
+        ("sweep", "bottleneck_proof_of_concept.py"),
+        ("plots", "render_manuscript_plots.py"),
+    ):
+        assert cli.main(["bench", command]) == 2
+        assert f"python scripts/{script}" in capsys.readouterr().err

@@ -6,6 +6,7 @@ LINCS, ToxCast, AOP-Wiki, or AOP-DB files are downloaded or committed.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +39,7 @@ from icg_cast.data_sources import (
     load_toxcast_summary,
 )
 from icg_cast.signatures import mutation_context_labels
+from icg_cast.workflows.calibration import run_calibration
 
 
 def _write_cosmic_matrix(path: Path) -> Path:
@@ -52,6 +54,30 @@ def _write_cosmic_matrix(path: Path) -> Path:
         }
     ).to_csv(path, index=False)
     return path
+
+
+@pytest.mark.parametrize("apply", [False, True])
+def test_python_calibration_exports_versioned_provenance(tmp_path: Path, apply: bool) -> None:
+    source = _write_cosmic_matrix(tmp_path / "input.csv")
+    original = registry().to_dict()
+    bundle, updates, files = run_calibration(
+        output_dir=tmp_path / "exports",
+        cosmic_path=source,
+        cosmic_name_map={"SBS4": "SBS4_like"},
+        apply_coefficients=apply,
+    )
+    assert load_calibration_bundle(files["calibration bundle"]) == bundle
+    provenance = json.loads(files["calibration provenance"].read_text(encoding="utf-8"))
+    assert provenance["schema_version"] == "0.1"
+    assert all(provenance[k] == record for k, record in bundle.provenance.items())
+    assert registry().to_dict() == original
+    if apply:
+        assert updates and provenance["coefficient_updates"] == updates
+        assert files["calibrated coefficients"].is_file()
+    else:
+        assert updates is None and "coefficient_updates" not in provenance
+        assert len(files) == 2
+        assert not (tmp_path / "exports" / "calibrated_coefficients.yaml").exists()
 
 
 def test_cosmic_calibrator_normalises_columns_and_renames(tmp_path: Path) -> None:

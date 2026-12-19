@@ -210,6 +210,36 @@ def test_stage1_estimator_override_is_cloned_and_used() -> None:
     assert model.predict_bottleneck(X).shape == S.shape
 
 
+@pytest.mark.parametrize("explicit_targets", [False, True])
+@pytest.mark.parametrize("explicit_features", [False, True])
+def test_stage1_excludes_bottleneck_targets_from_inputs(
+    explicit_targets: bool, explicit_features: bool
+) -> None:
+    observed = pd.DataFrame({"tx_a": [0.0, 0.1, 0.2, 0.3]})
+    states = pd.DataFrame(
+        {"state_final_DNA_adducts": [0.2, 0.4, 0.1, 0.5], "state_final_ROS": [0.1, 0.6, 0.2, 0.7]}
+    )
+    joined = observed.join(states)
+    model = MechanismBottleneckClassifier(
+        bottleneck_units=tuple(states.columns),
+        feature_columns=tuple(joined.columns) if explicit_features else None,
+        stage1_estimator=DecisionTreeRegressor(random_state=7),
+        stage2_estimator=LogisticRegression(),
+    )
+    model.fit(joined, [0, 1, 0, 1], S=states if explicit_targets else None)
+
+    assert model.feature_columns_ == ("tx_a",)
+    assert model.stage1_.n_features_in_ == 1
+    pd.testing.assert_frame_equal(model.predict_bottleneck(observed), model.predict_bottleneck(joined))
+
+
+def test_stage1_rejects_an_input_containing_only_targets() -> None:
+    states = pd.DataFrame({"state_final_ROS": [0.2, 0.3]})
+    model = MechanismBottleneckClassifier(bottleneck_units=tuple(states.columns))
+    with pytest.raises(ValueError, match="outside the bottleneck units"):
+        model.fit(states, [0, 1], S=states)
+
+
 def test_default_stage1_tracks_missingness_indicators() -> None:
     rng = np.random.default_rng(1)
     X = pd.DataFrame(
