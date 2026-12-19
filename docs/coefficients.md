@@ -1,37 +1,35 @@
 # Coefficient registry
 
-Every numeric coefficient that drives the qAOP dynamics, the `latent_risk`
-equation, the chemical archetype tables, and the host susceptibility
-distributions is declared in
-[materials/coefficient_cards.yaml](../materials/coefficient_cards.yaml)
-and loaded through [src/icg_cast/coefficients/](../src/icg_cast/coefficients/).
-
-Inline numeric literals in those code sites are forbidden. A pytest
-spot-check in
-[tests/test_coefficient_registry.py](../tests/test_coefficient_registry.py)
-catches the most obvious slips.
+The [coefficient registry](../src/icg_cast/coefficients/__init__.py) loads
+the default simulator's qAOP dynamics, latent-risk equation, archetype
+tables and host distributions from the packaged
+[coefficient cards](../src/icg_cast/data/coefficient_cards.yaml).
+The [registry tests](../tests/test_coefficient_registry.py) check these
+lookups. The [benchmark](benchmark.md#frozen-coefficients-and-identity)
+has its own snapshot and the reference oracle has a fixed equation.
 
 ## Card schema
 
-```yaml
-- name: dynamics.dna_adducts.decay
-  default_value: 0.68
-  units: "month^-1"
-  evidence_level: E4
-  effect_direction: 1
-  prior_distribution: auto
-  prior_params: {}
-  source: "starter kit (PLAN.md sections 6 and 7)"
-  notes: "first-order monthly persistence of the DNA-adduct burden between exposures"
-  last_reviewed: "2026-05-13"
-```
+This example shows a single bundled card with its inherited defaults filled in.
 
-Fields:
+```yaml
+schema_version: "0.2"
+cards:
+  - name: dynamics.dna_adducts.decay
+    default_value: 0.68
+    units: "month^-1"
+    evidence_level: E5
+    prior_distribution: auto
+    prior_params: {}
+    source: "synthetic starter-kit defaults (docs/coefficients.md; docs/theory.md)"
+    notes: "first-order monthly persistence of the DNA-adduct burden between exposures"
+    last_reviewed: "2026-05-13"
+```
 
 | Field            | Required | Meaning |
 |------------------|:--------:|---------|
-| `name`           | yes | Dotted namespace; must be unique. |
-| `default_value`  | yes | Scalar (float/int), vector (list of numbers), or string label. |
+| `name`           | yes | Unique, non-empty name with no surrounding whitespace. |
+| `default_value`  | yes | Finite scalar, non-empty vector of finite numbers, or non-blank string label. |
 | `effect_direction` | no | Net direction of effect on downstream risk: `1` harmful/increases risk, `-1` protective/decreases risk, `0` neutral/unknown. Used by MB-CNet sign constraints. |
 | `units`          | no  | Free-text units description. |
 | `evidence_level` | no  | One of `E1`..`E5`. Default `E5` (no source). |
@@ -41,7 +39,10 @@ Fields:
 | `notes`          | no  | Free-text explanation. |
 | `last_reviewed`  | no  | ISO date string. |
 
-Top-level `defaults` apply to every card unless the card overrides them.
+The YAML file needs a `cards` list. Top-level `defaults` apply to every card
+unless the card overrides them. Repeated YAML fields, unknown card fields and
+duplicate card names raise errors. Card order determines the order of seeded
+prior draws. The starter-kit source label identifies a synthetic assumption.
 
 ## Evidence levels
 
@@ -53,20 +54,42 @@ Top-level `defaults` apply to every card unless the card overrides them.
 | `E4` | Expert estimate, plausible biological order of magnitude. |
 | `E5` | No source ("hand-tuned to produce interesting cohorts"). |
 
-A coefficient is flagged "load-bearing" when the sensitivity audit
-(`icg-cast coeffs sensitivity`) shows >20% effect on any downstream metric;
-load-bearing coefficients must reach at least `E2`.
+The sensitivity audit flags **every** coefficient with an absolute relative
+change greater than 20% on any audited metric. Exactly 20% does not qualify.
+Only the heatmap is limited to the ten largest changes. Older flags files
+may include only ten qualifying coefficients. For a new review, regenerate
+the flags in a fresh directory and keep the original study files intact.
+
+All `LOAD_BEARING` coefficients require expert review. The `requires_action`
+column marks those below the E1/E2 evidence standard. A coefficient with
+less than 1% movement on every audited metric is a candidate for further
+investigation. A single simulation seed cannot establish that it is safe to
+remove.
 
 ## Coefficient uncertainty
 
-The point value in `default_value` is the center of the card's prior. In
-`auto` mode, strings, seeds, hard minima, hard maxima, and minimum counts
-stay fixed; bounded scalar/vector values use logit-normal priors; positive
-scalars use log-normal priors; signed scalars use signed log-normal priors;
-and probability vectors use Dirichlet priors. Evidence level controls the
-default spread: `E1` is tightest and `E5` is widest.
+The point value in `default_value` is the center of the card's prior.
+Strings and names ending in `.seed`, `.min`, `.max` or `.min_count` stay fixed.
+The default spread increases from `E1` to `E5`. For other cards, `auto`
+selects a distribution from the point value.
 
-Use point mode for exact reproducibility against previous demos:
+| Point value | Automatic prior |
+| --- | --- |
+| Scalar strictly between zero and one | Logit-normal |
+| Scalar of one or more | Lognormal |
+| Negative scalar | Signed lognormal |
+| Zero | Normal |
+| Non-negative vector summing to one | Dirichlet |
+| Other vector within [0, 1] | Logit-normal |
+| Other all-positive or all-negative vector | Lognormal or signed lognormal, respectively |
+| Remaining mixed vectors | Normal |
+
+A one-element vector uses the scalar rule. Use `sd` for an absolute normal
+standard deviation and `sigma` for spread on the log or logit scale. A vector
+of standard deviations must match the coefficient shape. The `low` and
+`high` bounds apply to signed values on the original scale.
+
+Use point mode to run with the selected registry's default values.
 
 ```python
 from icg_cast import SimConfig, simulate_cohort
@@ -74,8 +97,7 @@ from icg_cast import SimConfig, simulate_cohort
 cohort, _ = simulate_cohort(SimConfig(coefficient_mode="point"))
 ```
 
-Use prior-sample mode to draw one seedable coefficient realization for the
-whole cohort:
+Use prior-sample mode to draw one set of coefficients for the whole cohort.
 
 ```python
 cohort, _ = simulate_cohort(
@@ -83,7 +105,35 @@ cohort, _ = simulate_cohort(
 )
 ```
 
-The resulting cohort includes `coefficient_seed`; point mode writes `-1`.
+The resulting cohort includes `coefficient_seed`. Point mode writes `-1`.
+
+## Final-state risk
+
+[`biological_risk_equation`](../src/icg_cast/biology/biological_risk_equation.py)
+evaluates the supplied states using the active registry. A prior draw applies
+to every row in the call and leaves the active registry unchanged.
+
+```python
+from icg_cast import biological_risk_equation
+
+point = biological_risk_equation(cohort)
+sampled = biological_risk_equation(cohort, use_priors=True, seed=42)
+```
+
+These are final-state risks. The simulator derives `future_event_probability`
+from the full trajectory. The benchmark's `reference_risk_oracle` uses fixed
+coefficients and requires all eight states.
+
+Pass a DataFrame for one result per row. Pass a mapping or Series for a
+record with extra fields. Only recognized state names contribute to the
+calculation. Omitted states default to zero. Supplied values must be finite.
+For a batch, use one-dimensional vectors of equal length. Scalars and
+single-element vectors apply to all subjects.
+
+Named state arguments can override a mapping. When using a DataFrame,
+supply all states as columns. Unknown or repeated state keywords raise an
+error. Pass a complete record as `biological_risk_equation(record)` so that
+metadata stays separate from named state arguments.
 
 ## Python API
 
@@ -107,9 +157,56 @@ from icg_cast.coefficients import sampled_registry
 r3 = sampled_registry(seed=42)
 ```
 
-The default registry is cached at module level; the same object is
-returned on every `registry()` call. Set `ICG_CAST_COEFFICIENTS_PATH` to
-override the file location for one process.
+For a sensitivity analysis, draw several scalar priors from the supplied
+names, centers and evidence levels. These three inputs must have equal lengths.
+
+```python
+from icg_cast.coefficients import sample_coefficient_vector, sample_correlated_coefficients
+
+names = ["decay", "scale"]
+centers = [0.68, 1.2]
+levels = ["E4", "E3"]
+independent = sample_coefficient_vector(names, centers, levels, seed=42)
+paired = sample_correlated_coefficients(names, centers, levels, correlation=0.6, seed=42)
+```
+
+Both helpers apply the same automatic priors as `sample_coefficient`.
+The common correlation applies to the standard normal draws before the prior
+transformations. The resulting coefficients can have a different correlation.
+For `n` coefficients with `n >= 2`, the allowable range is `[-1/(n-1), 1]`.
+Use `rng=` with a NumPy generator for successive draws from the same stream.
+
+The default registry is cached. Use `replace_card` to change a value or its
+read-only prior parameters in a new registry. The original stays unchanged.
+The override below is local to the current execution context. Other sessions
+continue using their own selected registries.
+
+```python
+from icg_cast.coefficients import registry, use_registry
+
+base = registry()
+edited = base.replace_card("dynamics.dna_adducts.decay", prior_params={"sigma": 0.1})
+with use_registry(edited):
+    assert registry() is edited
+assert registry() is base
+```
+
+Released benchmark generators use their [frozen coefficient snapshot](benchmark.md#frozen-coefficients-and-identity)
+by default. Use an explicit `use_registry(...)` context for benchmark sensitivity
+experiments. An ordinary calibration bundle without KCC overrides retains the
+selected registry's KCC vectors.
+
+The loader checks the following locations in order.
+
+1. An explicit path passed to `load_registry(path)`.
+2. The file specified by `ICG_CAST_COEFFICIENTS_PATH`, if set. An invalid path
+   raises an error.
+3. The bundled registry at `icg_cast/data/coefficient_cards.yaml`.
+
+The loader never searches for a registry in the working directory. After
+changing the environment variable or replacing the file in a running process,
+call `icg_cast.coefficients.reset_cache()` to refresh both the default registry
+and cached coefficient values on the next access.
 
 ## CLI
 
@@ -123,6 +220,9 @@ icg-cast coeffs list --evidence E5
 # Inspect a namespace
 icg-cast coeffs list --prefix dynamics.latent_risk
 
+# Check one numeric card at 0.5x, 1x and 2x with a shared seed
+icg-cast coeffs sensitivity --coefficients dynamics.dna_adducts.decay --outdir outputs/decay_audit
+
 # Machine-readable
 icg-cast coeffs list --prefix archetypes --json
 
@@ -133,10 +233,6 @@ icg-cast simulate --coefficient-mode prior_sample --coefficient-seed 42
 icg-cast make-demo --coefficient-mode prior_sample --coefficient-seed 42
 ```
 
-`coeffs audit` is the smallest useful command to run on any branch that
-touches the registry. It surfaces the registry's evidence-level
-distribution and is intended to be wired into review prompts.
-
 ## Coverage status
 
 | Site | Status |
@@ -146,32 +242,20 @@ distribution and is intended to be wired into review prompts.
 | `omics.py` (transcriptomic / epigenomic module weights, signature mixing, total-mutation Poisson rate) | covered |
 | `signatures.py` (toy SBS recipe parameters: background gamma, per-context boosts, lower clip) | covered |
 | coefficient priors (`prior_distribution`, `prior_params`, seedable draws) | covered |
+| `benchmark/generators.py` | Partial. For example, `nonlinear_obs` defines observation weights and noise scales in the generator. |
 
-Current registry breakdown (run `icg-cast coeffs audit` to refresh):
-
-| Namespace | Cards | Notes |
-|---|---:|---|
-| `dynamics.*` | 74 | qAOP recurrence + `latent_risk` |
-| `susceptibility.*` | 20 | host distribution parameters |
-| `archetypes.*` | 18 | 8 KCC vectors + 8 signature labels + prior + noise |
-| `cohort.*` | 1 | high-risk quantile |
-| `omics.transcript.*` | 51 | 18 modules × ~3 inputs + measurement noise |
-| `omics.epi.*` | 24 | 8 modules × ~3 inputs + measurement noise |
-| `omics.signature_mix.*` | 10 | aging baseline + primary blend + oxidative blend |
-| `omics.mut_total.*` | 6 | Poisson rate intercept + 4 slope terms + min clip |
-| `signatures.*` | 14 | background gamma + per-signature boost recipe |
-| **total** | **218** | |
-
-Of these, **9 are `E4`** (archetype KCC vectors and the mutation-rate
-scale, where there is at least a literature order of magnitude) and the
-remaining 209 are `E5`. Calibration adapters can upgrade the COSMIC-tied
-signature, ToxCast-tied KCC, AOP-Wiki-tied coupling, and LINCS-tied
-transcriptomic module coefficients out of `E5`.
+Use `icg-cast coeffs audit` to count cards in the selected registry and
+`icg-cast coeffs list --prefix benchmark.` to inspect its benchmark cards.
+The sensitivity command runs the ordinary simulator. A benchmark-only
+parameter can show zero change because that simulator never reads it.
+The [calibration workflow](calibration.md#optional-coefficient-updates) can
+export a separate registry with ToxCast, AOP-Wiki and LINCS updates. COSMIC
+profiles are stored in the calibration bundle.
 
 ## How to edit a coefficient
 
 1. Edit
-   [materials/coefficient_cards.yaml](../materials/coefficient_cards.yaml).
+   [src/icg_cast/data/coefficient_cards.yaml](../src/icg_cast/data/coefficient_cards.yaml).
    Update `default_value`, `evidence_level`, `prior_distribution`,
    `prior_params`, `source`, `notes`, and `last_reviewed` together.
 2. Run `pytest tests/test_coefficient_registry.py -q` to verify the

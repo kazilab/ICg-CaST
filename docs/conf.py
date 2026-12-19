@@ -42,7 +42,8 @@ templates_path = ["_templates"]
 html_theme = "sphinx_rtd_theme"
 html_title = f"{PROJECT_NAME} documentation"
 html_short_title = PROJECT_NAME
-html_static_path = ["_static"] if (Path(__file__).parent / "_static").exists() else []
+html_static_path = ["_static"]
+html_css_files = ["icg-cast.css"]
 
 myst_enable_extensions = [
     "colon_fence",
@@ -63,7 +64,3 @@ autosummary_generate = True
 autodoc_typehints = "description"
 napoleon_google_docstring = True
 napoleon_numpy_docstring = True
-
-suppress_warnings = [
-    "myst.xref_missing",
-]

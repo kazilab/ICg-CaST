@@ -1,55 +1,54 @@
 # Theory
 
-ICg-CaST implements a synthetic causal scaffold for AI-integrated
-carcinogenomics. The core hypothesis is that chemical exposure archetypes
-perturb Key Characteristics of Carcinogens (KCCs), these perturbations move
-quantitative adverse-outcome-pathway (qAOP) state variables, the states generate
-multi-omic readouts, and those readouts are associated with a future synthetic
-cancer-transition endpoint.
+ICg-CaST explores an assumption about synthetic exposures. An exposure
+profile, dose and host characteristics shape a sequence of mechanistic
+states. Those states help generate both the molecular readouts and the
+simulated event. A model can learn to predict the event from the readouts
+because they share this history.
 
-This is a theory-development simulator, not a clinical, regulatory, or chemical
-safety classifier.
+## How a subject is generated
 
-## Modeled Layers
+1. **Exposure and host.** An archetype supplies ten key characteristics
+   of carcinogens (KCCs). The simulator varies their values, dose and
+   host factors for repair, antioxidant capacity, immune surveillance,
+   detoxification and baseline proliferation.
+2. **State history.** The quantitative adverse outcome pathway (qAOP)
+   model tracks DNA adducts, reactive oxygen species, inflammation,
+   epigenetic age, proliferation, mutation rate, clone fraction, a
+   driver-count proxy and immune clearance.
+3. **Molecular readouts.** Simulated states and exposure information
+   contribute to transcript and epigenetic modules, mutational signatures,
+   mutation contexts and burden.
+4. **Outcome.** The monthly states determine a latent risk trajectory.
+   The simulator accumulates hazard over the chosen months, then draws a
+   binary event from the resulting probability. See the [outcome equations](simulation.md#reading-the-outcomes).
 
-The package currently represents five linked layers:
+The molecular readouts and the event are separate outputs. For example,
+changing one transcript value in an exported cohort can alter a model's
+prediction. It will leave the simulator's recorded event unchanged.
 
-1. Exposure archetype and dose.
-2. Ten KCC coordinates with archetype-specific priors and stochastic variation.
-3. Host susceptibility factors for repair, antioxidant capacity, immune
-   surveillance, detox balance, and baseline proliferation.
-4. Monthly qAOP-like state trajectories for DNA adducts, ROS, inflammation,
-   epigenetic age, proliferation, mutation rate, clone fraction, driver-count
-   proxy, immune clearance, and latent risk.
-5. Multi-omic readouts including transcript modules, epigenomic modules,
-   mutational signature activities, 96-channel synthetic mutation contexts, and
-   mutation burden.
+## What the models can see
 
-The event label is generated from the latent state trajectory. Modeling helpers
-therefore explicitly exclude latent-risk summaries and future endpoint columns
-from feature sets.
+The [baseline workflow](cli.md#train) compares eight feature sets. Some
+include simulated states directly. Endpoint-derived columns and latent risk
+summaries are excluded to avoid revealing the outcome through the predictors.
 
-## Causal Interpretation
+[MB-CNet](bottleneck.md) uses the simulated states as training targets.
+At prediction time the model estimates nine states from the observed
+features. Its second stage predicts the event from those estimates. A good
+event ranking can coexist with poor recovery of a particular state. Check
+the individual state scores as well as mean recovery.
 
-The simulator encodes a proposed direction of mechanism:
+## What an edit can establish
 
-`exposure -> KCC perturbation -> qAOP states -> omic readouts -> synthetic future transition`
+The [intervention dictionary](../materials/intervention_dictionary.csv)
+distinguishes two experiments. Baselines edit named feature columns and
+[score directional agreement](validation.md#mechanistic-checks). ICg-Bench
+edits the states predicted by the first stage and checks both direction
+and response size. Neither experiment reruns the subject's monthly history.
 
-The baseline models learn associations from generated features to the synthetic
-endpoint. Their performance is useful for checking whether the simulated signal
-is recoverable, but it is not evidence that a real exposure causes cancer.
-
-## Counterfactual Checks
-
-Counterfactual tests perturb feature groups that correspond to mechanism-level
-interventions:
-
-- DNA repair rescue.
-- ROS and inflammation blockade.
-- Epigenetic memory reset.
-- Proliferation suppression.
-- Immune surveillance restore.
-
-These tests are model stress tests. They ask whether a trained model responds in
-the expected direction when mechanism-linked features are shifted. They do not
-estimate real treatment effects.
+The [benchmark](benchmark.md) includes two cohorts whose outcome equation
+contradicts selected prior signs. They let you ask whether a fitted model
+can depart from an incorrect assumption. Agreement with a sign imposed
+during fitting cannot independently verify the assumption. See
+[ethics and limitations](ethics_and_limitations.md) for reporting guidance.

@@ -21,11 +21,18 @@ Do not use outputs from this package to claim:
 - Synthetic benchmark performance transfers to real biology.
 - Counterfactual feature perturbations estimate real treatment effects.
 
-## Real Data
+## Local reference data
 
-Real-data connectors, if added, should remain optional and disabled by default.
-Each connector should document source, retrieval date, version, license terms,
-citation notes, transformation steps, and known limitations.
+The [file readers](data_sources.md) accept local inputs. Ordinary runs work
+without them. Use only material you are permitted to process. Record the
+source, version, retrieval date, licence, transformations and limitations
+alongside the [calibration provenance](calibration.md). Calibration changes
+some simulator or graph inputs. The resulting cohorts remain synthetic.
+
+Upload only synthetic cohorts in the [browser app](streamlit_app.md).
+Keep participant records, controlled data and identifiers off shared
+servers and out of published bundles. Review local paths in provenance and
+CLI metadata before sharing them.
 
 ## Bias and Validity Risks
 

@@ -1,49 +1,76 @@
 # Data Sources
 
-ICg-CaST defaults to synthetic data. Optional data-source adapters are
-local-file loaders for future calibration or validation workflows. They do not
-download files, call remote APIs, or handle controlled-access data.
+The default simulation and benchmark use synthetic data. ICg-CaST reads
+[packaged resources](package_layout.md#packaged-resources) from `icg_cast/data/`.
+The Python modules in `icg_cast/data_sources/` read local files only when
+a caller supplies a path. They do not download datasets.
 
-> For the calibration prototype that consumes these adapters to override
-> pieces of the synthetic simulator and theory graph, see
-> [docs/calibration.md](calibration.md).
+## Inputs used by calibration
 
-Each adapter returns a `DataSourceBundle` with:
+The [calibration workflow](calibration.md) accepts any subset of these five
+sources through `icg-cast calibrate` or `build_calibration_bundle()`. It loads
+each selected file through the corresponding adapter. The
+[example](../examples/run_calibration.py) runs on synthetic fixtures.
 
-- `data`: loaded `pandas.DataFrame`.
-- `provenance`: source name, version, retrieval date, local file, license notes,
-  citation notes, and SHA-256 digest.
-- `metadata`: adapter-specific row counts and validation details.
-
-## Supported Stub Adapters
-
-| Source | Adapter | Expected input | Package behavior |
+| Source | Python loader | CLI flag | Use in calibration |
 | --- | --- | --- | --- |
-| AOP-Wiki | `load_aopwiki_export` | CSV/TSV/JSON edge or node export | Loads local file; can map `source`/`target` edge lists to a graph. |
-| EPA AOP-DB | `load_aopdb_export` | CSV/TSV/JSON/SQLite-derived table | Loads local table and records provenance. |
-| EPA ToxCast/CompTox | `load_toxcast_summary` | Local summary table plus optional mapping table | Keeps assay summaries separate from KCC mapping metadata. |
-| COSMIC Mutational Signatures | `load_cosmic_sbs_matrix` | Local 96-channel SBS matrix | Validates 96 contexts and non-negative signature columns. |
-| SigProfilerExtractor | `load_sigprofiler_activities` | Local activity table | Loads exported activity matrix; no optional dependency import. |
-| LINCS L1000 | `load_lincs_signatures` | Local signature table plus optional metadata | Records perturbagen metadata row counts when provided. |
-| CTD | `load_ctd_chemical_gene_disease` | Local CTD export table | Loads local curated relationship table. |
-| NCI GDC/TCGA/CPTAC | `load_gdc_manifest` | Local manifest or open metadata table | Warns against committing controlled-access data. |
+| COSMIC | `load_cosmic_sbs_matrix` | `--cosmic` | Reads 96 distinct contexts and finite non-negative profiles with positive mass. |
+| LINCS | `load_lincs_signatures` | `--lincs` and `--lincs-module-map` | Maps gene scores to transcript module priors. |
+| ToxCast | `load_toxcast_summary` | `--toxcast` and `--toxcast-mapping` | Maps assay hit calls to per-chemical KCC vectors. |
+| AOP-Wiki | `load_aopwiki_export` | `--aopwiki` | Supplies edges for the theory graph. |
+| AOP-DB | `load_aopdb_export` | `--aopdb` | Supplies node attributes for the theory graph. |
+
+The default LINCS columns are `perturbagen`, `gene` and `score`. Its map
+requires `gene` and `module`. ToxCast uses `chemical_id`, `assay` and
+`hit_call`, with `assay` and `kcc_id` in the map. The calibration
+functions perform the mapping. For an AOP-Wiki
+graph containing only the supplied edges, use `map_aop_to_theory_graph`.
+To add edges to the default graph, use `build_theory_graph(calibration=bundle)`.
+
+## Standalone Python loaders
+
+These public functions read tables for inspection in Python. They have no
+calibration CLI flags and do not feed the Streamlit app, simulator or benchmark.
+
+| Source | Python loader | Input |
+| --- | --- | --- |
+| CTD | `load_ctd_chemical_gene_disease` | Exported chemical, gene and disease relationships |
+| NCI GDC | `load_gdc_manifest` | Manifest or open metadata table |
+| SigProfilerExtractor | `load_sigprofiler_activities` | Exported activity table |
+
+## Reading a local table
+
+Each loader returns a `DataSourceBundle`. Its `data` field holds a pandas
+DataFrame, `metadata` describes the table, and `provenance` records its origin.
+
+```python
+from icg_cast.data_sources import load_gdc_manifest
+
+manifest = load_gdc_manifest("local/manifest.tsv")
+print(manifest.metadata["row_count"])
+print(manifest.provenance["sha256"])
+```
+
+The shared reader supports CSV, TSV, tab-delimited TXT, JSON, JSONL, NDJSON
+and SQLite. SQLite files open read-only. By default the reader selects the
+first user table alphabetically and skips internal tables. Use `table=` or
+`--aopdb-table` to select a specific SQLite table or view. The AOP-DB bundle
+records the selected name in `metadata["table"]`.
 
 ## Provenance
 
-Use `materials/provenance_template.json` as the minimum payload shape for any
-user-supplied source. Runtime validation in `icg_cast.data_sources` enforces
-the same required fields, a local-file path, and a lowercase SHA-256 digest.
-The machine-readable schema is
-`materials/calibration_provenance.schema.json`.
+`icg-cast calibrate` writes `calibration_provenance.json` with schema version
+`0.1`, one record per primary input file, and `coefficient_updates` when
+`--apply-coefficients` is used. Each record includes the local path and
+SHA-256 digest. The digest covers the primary file only. Keep the matching
+mapping tables and optional metadata files alongside the input for reproducibility.
 
-`icg-cast calibrate` writes `calibration_provenance.json` with
-`schema_version: "0.1"`, one provenance record per adapter, and optional
-`coefficient_updates` when `--apply-coefficients` is used. The maintainer must
-fill in source version, retrieval date, license terms, and citation before
-using real data in analysis.
+The [template](../materials/provenance_template.json) and
+[schema](../materials/calibration_provenance.schema.json) specify the required
+fields. Replace the source version, retrieval date, license and citation
+placeholders before using external data in an analysis.
 
-## Access and License Notes
+## Access and license notes
 
-Public availability does not mean unrestricted reuse. COSMIC, CTD, LINCS, EPA,
-GDC, and other resources may have distinct citation, license, and access terms.
-Controlled-access human genomic data must not be committed to this repository.
+Check each source's access, license and citation terms. Keep controlled-access
+human genomic data out of this repository.
